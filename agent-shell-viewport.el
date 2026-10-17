@@ -102,6 +102,13 @@
 (declare-function agent-shell--render-markdown-body "agent-shell")
 (declare-function agent-shell-completion--setup "agent-shell-completion")
 (declare-function agent-shell-yank-dwim "agent-shell")
+(defvar agent-shell--prompt-suggestion-overlay)
+(declare-function agent-shell--prompt-suggestion-text "agent-shell-prompt-suggestion")
+(declare-function agent-shell--prompt-suggestion-choices "agent-shell-prompt-suggestion")
+(declare-function agent-shell--prompt-suggestion-offer "agent-shell-prompt-suggestion")
+(declare-function agent-shell--prompt-suggestion-refresh "agent-shell-prompt-suggestion")
+(declare-function agent-shell--prompt-suggestion-remove "agent-shell-prompt-suggestion")
+(declare-function agent-shell--prompt-suggestion-after-change "agent-shell-prompt-suggestion")
 
 (defvar-local agent-shell-viewport--clean-up t)
 
@@ -135,6 +142,12 @@ which changes out from under a stale comparison.")
   "Current index into `comint-input-ring' for history navigation.")
 ;; Survives mode switches (edit <-> view) which clear buffer-local vars.
 (put 'agent-shell-viewport--ring-index 'permanent-local t)
+
+(defvar-local agent-shell-viewport--at-suggestion nil
+  "Which suggestion M-n put in the compose buffer, from 0, or nil.
+`agent-shell-viewport--compose-snapshot' then holds the draft it replaced.")
+;; Survives mode switches (edit <-> view) which clear buffer-local vars.
+(put 'agent-shell-viewport--at-suggestion 'permanent-local t)
 
 (defvar-local agent-shell-viewport--edit-pending-index nil
   "Index of the pending prompt this compose buffer is editing, or nil.
@@ -319,6 +332,7 @@ that reset only some of them would carry a stale peek or ring index into
 the next draft."
   (setq agent-shell-viewport--compose-snapshot nil)
   (setq agent-shell-viewport--ring-index nil)
+  (setq agent-shell-viewport--at-suggestion nil)
   (setq agent-shell-viewport--page-cursor nil))
 
 (defun agent-shell-viewport--recenter ()
@@ -727,6 +741,9 @@ Optionally set its PROMPT and RESPONSE."
     ;; the next compose.
     (setq agent-shell-viewport--edit-pending-index nil
           agent-shell-viewport--edit-pending-prompt nil)
+    ;; Likewise the suggestion: `agent-shell-viewport-next-history' marks
+    ;; it after inserting it through here.
+    (setq agent-shell-viewport--at-suggestion nil)
     (when prompt
       (insert
        (if (derived-mode-p 'agent-shell-viewport-view-mode)
@@ -755,6 +772,9 @@ Optionally set its PROMPT and RESPONSE."
     ;; Keep the compose spacer tied to the actual buffer contents, even
     ;; when tests or callers stub header rendering.
     (agent-shell-viewport--sync-layout-spacer)
+    ;; An empty compose buffer shows the suggested prompt in gray.
+    ;; `erase-buffer' on an already empty buffer runs no change hook.
+    (agent-shell--prompt-suggestion-refresh)
     ;; TODO: Render prompt markdown?
     ))
 
@@ -880,6 +900,36 @@ buffer."
   (interactive)
   (unless (derived-mode-p 'agent-shell-viewport-edit-mode)
     (user-error "Not in a shell viewport buffer"))
+  (let ((index agent-shell-viewport--at-suggestion))
+    (cond
+     ((and index (> index 0)
+           (nth (1- index) (agent-shell--prompt-suggestion-choices)))
+      ;; Back to the previous suggestion; edits to this one are dropped.
+      (agent-shell-viewport--show-suggestion (1- index)))
+     (index
+      ;; Back from the first suggestion to the draft it replaced.
+      (agent-shell-viewport--restore-compose-snapshot))
+     (t
+      (agent-shell-viewport--previous-history)))))
+
+(defun agent-shell-viewport--show-suggestion (index)
+  "Replace the compose buffer's text with suggestion INDEX."
+  (agent-shell-viewport--initialize :prompt "")
+  (setq agent-shell-viewport--at-suggestion index)
+  (agent-shell--prompt-suggestion-offer index))
+
+(defun agent-shell-viewport--restore-compose-snapshot ()
+  "Put back the draft saved in `agent-shell-viewport--compose-snapshot'."
+  (let ((snapshot agent-shell-viewport--compose-snapshot))
+    (setq agent-shell-viewport--ring-index nil)
+    (agent-shell-viewport--initialize)
+    (when snapshot
+      (insert (map-elt snapshot :content))
+      (goto-char (map-elt snapshot :location))
+      (setq agent-shell-viewport--compose-snapshot nil))))
+
+(defun agent-shell-viewport--previous-history ()
+  "Insert the previous prompt from history into the compose buffer."
   (let* ((ring (with-current-buffer (agent-shell-viewport--shell-buffer)
                  (seq-filter
                   (lambda (item)
@@ -909,32 +959,49 @@ buffer."
        :prompt (seq-elt ring agent-shell-viewport--ring-index)))))
 
 (defun agent-shell-viewport-next-history ()
-  "Insert next prompt from history into compose buffer."
+  "Insert next prompt from history into compose buffer.
+
+Past the newest entry, inserts the prompt the agent predicts you will
+send next, saving the draft it replaces, and then each alternative it
+offered, in its order; \\[agent-shell-viewport-previous-history] steps
+back to the draft.  See `agent-shell-prompt-suggestions'.  TAB runs this
+command too, from the gray suggestion and from an unedited suggestion
+that has a next one."
   (declare (modes agent-shell-viewport-edit-mode))
   (interactive)
   (unless (derived-mode-p 'agent-shell-viewport-edit-mode)
     (user-error "Not in a shell viewport buffer"))
-  (unless agent-shell-viewport--ring-index
-    (user-error "No more history"))
-  (let* ((ring (with-current-buffer (agent-shell-viewport--shell-buffer)
-                 (seq-filter
-                  (lambda (item)
-                    (not (string-empty-p item)))
-                  (ring-elements comint-input-ring))))
-         (next-index (1- agent-shell-viewport--ring-index)))
-    (if (< next-index 0)
-        ;; Past newest entry, restore in-progress compose text.
-        (let ((snapshot agent-shell-viewport--compose-snapshot))
-          (setq agent-shell-viewport--ring-index nil)
-          (agent-shell-viewport--initialize)
-          (when snapshot
-            (insert (map-elt snapshot :content))
-            (goto-char (map-elt snapshot :location))
-            (setq agent-shell-viewport--compose-snapshot nil)))
-      ;; Show older entry.
-      (setq agent-shell-viewport--ring-index next-index)
-      (agent-shell-viewport--initialize
-       :prompt (seq-elt ring next-index)))))
+  (cond
+   (agent-shell-viewport--at-suggestion
+    (let ((index (1+ agent-shell-viewport--at-suggestion)))
+      (unless (nth index (agent-shell--prompt-suggestion-choices))
+        (user-error "End of future history"))
+      (agent-shell-viewport--show-suggestion index)))
+   (agent-shell-viewport--ring-index
+    (let* ((ring (with-current-buffer (agent-shell-viewport--shell-buffer)
+                   (seq-filter
+                    (lambda (item)
+                      (not (string-empty-p item)))
+                    (ring-elements comint-input-ring))))
+           (next-index (1- agent-shell-viewport--ring-index)))
+      (if (< next-index 0)
+          ;; Past newest entry, restore in-progress compose text.
+          (agent-shell-viewport--restore-compose-snapshot)
+        ;; Show older entry.
+        (setq agent-shell-viewport--ring-index next-index)
+        (agent-shell-viewport--initialize
+         :prompt (seq-elt ring next-index)))))
+   ((agent-shell--prompt-suggestion-choices)
+    ;; Past the draft, into future history.  Saved the way
+    ;; `agent-shell-viewport-previous-history' saves it, so a draft
+    ;; already parked by paging is kept.
+    (unless agent-shell-viewport--compose-snapshot
+      (setq agent-shell-viewport--compose-snapshot
+            `((:content . ,(buffer-string))
+              (:location . ,(point)))))
+    (agent-shell-viewport--show-suggestion 0))
+   (t
+    (user-error "No more history"))))
 
 (defun agent-shell-viewport-search-history ()
   "Search prompt history, select, and insert into compose buffer.
@@ -1744,8 +1811,54 @@ alone fires a prompt at a working agent."
         (with-current-buffer shell-buffer
           (agent-shell--prompt-queue-paused-p)))))
 
+(defun agent-shell-viewport--tab-takes-suggestion-p ()
+  "Return non-nil when TAB should run `agent-shell-viewport-next-history'.
+
+That is at an empty compose buffer showing the suggestion in gray, and
+at a suggestion M-n or TAB inserted, unedited, when another follows it.
+Never while in-buffer completion runs: a popup cycles its candidates
+with TAB."
+  (and (derived-mode-p 'agent-shell-viewport-edit-mode)
+       (not completion-in-region-mode)
+       (if (= (buffer-size) 0)
+           (overlayp agent-shell--prompt-suggestion-overlay)
+         (when-let* ((index agent-shell-viewport--at-suggestion)
+                     (choices (agent-shell--prompt-suggestion-choices))
+                     ((nth (1+ index) choices)))
+           (equal (buffer-string) (nth index choices))))))
+
+(defconst agent-shell-viewport--tab-suggestion-binding
+  '(menu-item "" agent-shell-viewport-next-history
+              :filter (lambda (command)
+                        (when (agent-shell-viewport--tab-takes-suggestion-p)
+                          command)))
+  "TAB binding that takes the suggestion, or else gives way.
+When the suggestion does not apply, the filter returns nil and TAB falls
+through to the next keymap.")
+
+(defvar agent-shell-viewport--list-edit-overriding-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map agent-shell-list-edit-mode-map)
+    ;; A filter's nil does not reach the parent map, so name list
+    ;; editing's TAB here instead.
+    (define-key map (kbd "TAB")
+                '(menu-item "" agent-shell-viewport-next-history
+                            :filter (lambda (command)
+                                      (if (agent-shell-viewport--tab-takes-suggestion-p)
+                                          command
+                                        (lookup-key agent-shell-list-edit-mode-map
+                                                    (kbd "TAB"))))))
+    map)
+  "Stands in for `agent-shell-list-edit-mode-map' in compose buffers.
+List editing binds TAB, and a minor mode's keys outrank the major
+mode's, so TAB reaches the suggestion only through this map.  A
+completion popup's keymap is installed later, ahead of this one.")
+
 (defvar agent-shell-viewport-edit-mode-map
   (let ((map (make-sparse-keymap)))
+    ;; Takes the suggestion with list editing off; see
+    ;; `agent-shell-viewport--list-edit-overriding-map' for when it is on.
+    (define-key map (kbd "TAB") agent-shell-viewport--tab-suggestion-binding)
     (define-key map (kbd "C-c C-c") #'agent-shell-viewport-compose-send)
     ;; Both spellings: a GUI frame and a terminal disagree on which arrives.
     (define-key map (kbd "M-RET") #'agent-shell-viewport-compose-send-override)
@@ -2012,8 +2125,14 @@ edits, completes, and submits."
              (eq agent-shell-header-style 'text))
     (setq agent-shell-viewport--layout-spacer-overlay
           (make-overlay (point-min) (point-min)))
+    ;; Emacs draws after-strings at a position before its before-strings,
+    ;; higher priority first.  As the highest-priority after-string, the
+    ;; newline comes before everything else at the start of the buffer,
+    ;; such as a completion popup's preview of an empty region.
     (overlay-put agent-shell-viewport--layout-spacer-overlay
-                 'before-string "\n")))
+                 'priority most-positive-fixnum)
+    (overlay-put agent-shell-viewport--layout-spacer-overlay
+                 'after-string "\n")))
 
 (defun agent-shell-viewport--compose-disposition-label (disposition)
   "Return the label for what a send will do while a turn is running.
@@ -2269,11 +2388,20 @@ For example, offer to kill associated shell session."
   (setq-local wrap-prefix "  ")
   (agent-shell-completion--setup)
   (agent-shell-list-edit-mode +1)
+  (setq-local minor-mode-overriding-map-alist
+              (cons (cons 'agent-shell-list-edit-mode
+                          agent-shell-viewport--list-edit-overriding-map)
+                    minor-mode-overriding-map-alist))
   (agent-shell--enable-dnd)
   (yank-media-handler "image/.*" #'agent-shell--yank-media-image)
   (agent-shell-viewport--update-header)
   (let ((inhibit-read-only t))
     (erase-buffer))
+  (add-hook 'after-change-functions #'agent-shell--prompt-suggestion-after-change nil t)
+  (add-hook 'completion-in-region-mode-hook #'agent-shell--prompt-suggestion-refresh nil t)
+  ;; The gray text belongs to the compose page; view mode shows none.
+  (add-hook 'change-major-mode-hook #'agent-shell--prompt-suggestion-remove nil t)
+  (agent-shell--prompt-suggestion-refresh)
   ;; A major-mode change keeps `buffer-undo-list', so without this undo
   ;; in compose brings back the pages view mode erased and inserted.
   (setq buffer-undo-list nil)
