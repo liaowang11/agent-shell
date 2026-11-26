@@ -1413,6 +1413,8 @@ nonblank content also folds the current group.
 | agent-shell-notice-filter-function               | Function to filter or transform notices before they are displayed.              |
 | agent-shell-omp-acp-command                      | Command and parameters for the Oh My Pi (omp) ACP client.                       |
 | agent-shell-omp-environment                      | Environment variables for the Oh My Pi (omp) client.                            |
+| agent-shell-omp-figure-command                   | Command that draws figures, run locally even for a remote shell.                |
+| agent-shell-omp-figures                          | Whether omp shells draw figures: mermaid, svg and LaTeX math.                   |
 | agent-shell-openai-authentication                | Configuration for OpenAI authentication.                                        |
 | agent-shell-openai-codex-acp-command             | Command and parameters for the OpenAI Codex client.                             |
 | agent-shell-openai-codex-acp-update-command      | Command and parameters to update the OpenAI Codex client.                       |
@@ -1448,7 +1450,9 @@ nonblank content also folds the current group.
 | agent-shell-screenshot-command                   | The program to use for capturing screenshots.                                   |
 | agent-shell-section-functions                    | Abnormal hook run after overlays are applied (experimental).                    |
 | agent-shell-session-choices-function             | Function to transform the choices offered when starting a shell.                |
+| agent-shell-session-deleted-functions            | Abnormal hook run after an agent has deleted a session.                         |
 | agent-shell-session-fork-restore-history         | Whether to restore history when forking a session.                              |
+| agent-shell-session-list-include-worktrees       | Non-nil to also list sessions from the repository’s other worktrees.            |
 | agent-shell-session-list-page-limit              | Maximum number of pages to request when listing sessions.                       |
 | agent-shell-session-restore-verbosity            | How much prior context to show when restoring a session.                        |
 | agent-shell-session-strategy                     | How to handle sessions when starting a new shell.                               |
@@ -1472,6 +1476,7 @@ nonblank content also folds the current group.
 | agent-shell-usage-format-function                | Function returning the usage text shown at turn end.                            |
 | agent-shell-user-message-expand-by-default       | Whether user message sections should be expanded by default.                    |
 | agent-shell-viewport-dismiss-on-send             | Non-nil dismisses the viewport compose window after sending.                    |
+| agent-shell-viewport-reply-style                 | How ‘agent-shell-viewport-reply’ and ‘agent-shell-viewport-quote-reply’ reply.  |
 | agent-shell-worktree-create-function             | Function to create a Git worktree.                                              |
 | agent-shell-write-inhibit-minor-modes            | List of minor mode commands to inhibit during ‘fs/write_text_file’ edits.       |
 | agent-shell-xai-acp-command                      | Command and parameters for the Grok Build ACP client.                           |
@@ -1605,6 +1610,7 @@ nonblank content also folds the current group.
 |                                                       | agent-shell-new-shell                                   | Start a new agent shell.                                                       |
 |                                                       | agent-shell-new-temp-shell                              | Start a new agent shell in a temporary directory.                              |
 |                                                       | agent-shell-new-worktree-shell                          | Create a new git worktree and start an agent shell in it.                      |
+| C-<down> or M-n                                | agent-shell-next-input                | Cycle forwards through input history, then through the suggested prompts.     |
 | n or TAB                                              | agent-shell-next-item                                   | Go to next item.                                                               |
 |                                                       | agent-shell-next-permission-button                      | Jump to the next button.                                                       |
 |                                                       | agent-shell-omp-start                                   | Start an interactive Oh My Pi (omp) agent shell.                               |
@@ -1614,6 +1620,7 @@ nonblank content also folds the current group.
 |                                                       | agent-shell-opencode-start-agent                        | Start an interactive OpenCode agent shell.                                     |
 | C-c C-o                                               | agent-shell-other-buffer                                | Switch to other associated buffer (viewport vs shell).                         |
 |                                                       | agent-shell-pi-start-agent                              | Start an interactive Pi coding agent shell.                                    |
+| C-<up> or M-p                                  | agent-shell-previous-input            | Cycle backwards through input history, saving input.                          |
 | p or <backtab>                                        | agent-shell-previous-item                               | Go to previous item.                                                           |
 |                                                       | agent-shell-previous-permission-button                  | Jump to the previous button.                                                   |
 |                                                       | agent-shell-prompt-compose                              | Compose an `agent-shell' prompt in a dedicated buffer.                         |
