@@ -73,6 +73,8 @@
 (declare-function agent-shell--active-requests-p "agent-shell")
 (declare-function agent-shell--delete-fragment "agent-shell")
 (declare-function agent-shell--emit-event "agent-shell")
+(declare-function agent-shell--render-tool-call-fragment "agent-shell")
+(declare-function agent-shell--save-tool-call "agent-shell")
 (declare-function agent-shell--state "agent-shell")
 (declare-function agent-shell--update-fragment "agent-shell")
 (declare-function agent-shell-interrupt "agent-shell")
@@ -109,6 +111,62 @@ For example:
   (when-let* ((questions (map-elt raw-input 'questions))
               ((not (seq-empty-p questions))))
     (seq-every-p (lambda (question) (map-elt question 'question)) questions)))
+
+(defun agent-shell-elicitation--generic-title-p (title)
+  "Return non-nil when TITLE is nil, empty, or a generic ask-question name.
+
+For example:
+
+  (agent-shell-elicitation--generic-title-p \"Run ask_question\")
+  => t
+
+  (agent-shell-elicitation--generic-title-p \"Which colour?\")
+  => nil"
+  (or (null title)
+      (let ((trimmed (string-trim title)))
+        (or (string-empty-p trimmed)
+            (string-match-p "\\`\\(?:run \\)?ask[_ ]question\\'"
+                            (downcase trimmed))))))
+
+(defun agent-shell-elicitation--questionnaire-title (raw-input)
+  "Return a tool-call title built from RAW-INPUT's questions, or nil.
+
+For a single question, returns its text; for multiple questions, appends
+\"(+N more)\".
+
+For example:
+
+  (agent-shell-elicitation--questionnaire-title
+   \\='((questions . [((question . \"Which colour?\"))
+                   ((question . \"Which size?\"))])))
+  => \"Which colour? (+1 more)\""
+  (when (agent-shell-elicitation--questionnaire-p raw-input)
+    (let* ((questions (append (map-elt raw-input 'questions) nil))
+           (first (map-elt (car questions) 'question)))
+      (if (cdr questions)
+          (format "%s (+%d more)" first (1- (length questions)))
+        first))))
+
+(defun agent-shell-elicitation--format-questionnaire (raw-input)
+  "Format RAW-INPUT's questions as readable prose, or nil when not one.
+
+Used when a completed questionnaire tool call has no agent-supplied
+content or recorded answer, such as on session restore.
+
+For example:
+
+  (agent-shell-elicitation--format-questionnaire
+   \\='((questions . [((question . \"Colour?\")) ((question . \"Size?\"))])))
+  => \"1. Colour?\\n2. Size?\""
+  (when (agent-shell-elicitation--questionnaire-p raw-input)
+    (let ((questions (append (map-elt raw-input 'questions) nil)))
+      (if (cdr questions)
+          (string-join
+           (seq-map-indexed (lambda (question index)
+                              (format "%d. %s" (1+ index) (map-elt question 'question)))
+                            questions)
+           "\n")
+        (map-elt (car questions) 'question)))))
 
 (cl-defun agent-shell-elicitation--pending-for-tool-call-p (&key state tool-call-id)
   "Return non-nil when a form raised for TOOL-CALL-ID in STATE awaits an answer.
@@ -278,20 +336,48 @@ looks like two, and a user can answer it twice in contradictory ways.")
 (defun agent-shell-elicitation--custom-answer-for (schema)
   "Return the field key SCHEMA declares itself the free-text companion of.
 
-Returns nil for an ordinary field.  See
-`agent-shell-elicitation--custom-answer-meta-key'."
-  (map-nested-elt schema (list '_meta
-                               agent-shell-elicitation--custom-answer-meta-key
-                               'questionId)))
+Checks both `_meta._askUserQuestionCustomAnswer' and
+`_meta.jetbrains.air.customAnswer'.  Returns nil for an ordinary field.
+See `agent-shell-elicitation--custom-answer-meta-key'."
+  (or (map-nested-elt schema (list '_meta
+                                    agent-shell-elicitation--custom-answer-meta-key
+                                    'questionId))
+      (map-nested-elt schema '(_meta jetbrains air customAnswer questionId))))
+
+(defun agent-shell-elicitation--convention-custom-answer-for (field fields)
+  "Return the select key FIELD is a naming-convention \"Other\" box for, or nil.
+
+Matches an optional unlinked string field titled \"Other\" whose key is
+`<select>_other' or `<select>_custom', where `<select>' is a select in
+FIELDS.
+
+For example, given `q1' (a select) and optional `q1_other' titled \"Other\":
+
+  => \"q1\""
+  (when-let* (((eq (map-elt field :type) 'string))
+              ((not (map-elt field :required)))
+              ((not (map-elt field :custom-answer-for)))
+              ((equal (downcase (or (map-elt field :title) "")) "other"))
+              (key (map-elt field :key))
+              ((string-match "\\`\\(.+\\)_\\(?:other\\|custom\\)\\'" key))
+              (parent-key (match-string 1 key))
+              ((seq-find (lambda (each)
+                           (and (equal (map-elt each :key) parent-key)
+                                (memq (map-elt each :type)
+                                      '(single-select multi-select))))
+                         fields)))
+    parent-key))
 
 (defun agent-shell-elicitation--link-custom-answers (fields)
   "Fold each free-text companion in FIELDS into the select it answers for.
 
-The select gains `:custom-key', naming the companion; the companion gains
-`:folded-into', naming the select.  The renderer then offers the companion
-as one more option of that select rather than as a field of its own, so
-picking an option and typing an answer are alternatives rather than both
-being answerable at once.
+The select gains `:custom-key' (naming the companion) and
+`:custom-wire-mode' (`combine' for explicit `_meta' links, `separate' for
+naming-convention links); the companion gains `:folded-into', naming the
+select.  The renderer then offers the companion as one more option of
+that select rather than as a field of its own, so picking an option and
+typing an answer are alternatives rather than both being answerable at
+once.
 
 A companion whose named field is missing, or is not a select, is left
 alone and renders as the ordinary text field it is.
@@ -300,24 +386,41 @@ For example, given a select `question_0' and a companion naming it:
 
   => the select gains (:custom-key . \"question_0_custom\")
      and the companion gains (:folded-into . \"question_0\")"
-  (let ((links (seq-keep
-                (lambda (field)
-                  (when-let* (((eq (map-elt field :type) 'string))
-                              (parent-key (map-elt field :custom-answer-for))
-                              (parent (seq-find (lambda (each)
-                                                  (equal (map-elt each :key) parent-key))
-                                                fields))
-                              ((memq (map-elt parent :type) '(single-select multi-select))))
-                    (cons parent-key (map-elt field :key))))
-                fields)))
+  (let* ((meta-links
+          (seq-keep
+           (lambda (field)
+             (when-let* (((eq (map-elt field :type) 'string))
+                         (parent-key (map-elt field :custom-answer-for))
+                         (parent (seq-find (lambda (each)
+                                             (equal (map-elt each :key) parent-key))
+                                           fields))
+                         ((memq (map-elt parent :type) '(single-select multi-select))))
+               (list parent-key (map-elt field :key) 'combine)))
+           fields))
+         (links
+          (seq-reduce
+           (lambda (acc field)
+             (if-let* ((parent-key (agent-shell-elicitation--convention-custom-answer-for
+                                    field fields))
+                       ((not (assoc parent-key acc))))
+                 (append acc (list (list parent-key (map-elt field :key) 'separate)))
+               acc))
+           fields meta-links)))
     (seq-map (lambda (field)
-               (cond ((map-elt links (map-elt field :key))
-                      (agent-shell-elicitation--assoc-put
-                       field :custom-key (map-elt links (map-elt field :key))))
-                     ((rassoc (map-elt field :key) links)
-                      (agent-shell-elicitation--assoc-put
-                       field :folded-into (car (rassoc (map-elt field :key) links))))
-                     (t field)))
+               (let* ((key (map-elt field :key))
+                      (as-parent (assoc key links))
+                      (as-child (seq-find (lambda (link)
+                                            (equal (nth 1 link) key))
+                                          links)))
+                 (cond (as-parent
+                        (agent-shell-elicitation--assoc-put
+                         (agent-shell-elicitation--assoc-put
+                          field :custom-key (nth 1 as-parent))
+                         :custom-wire-mode (nth 2 as-parent)))
+                       (as-child
+                        (agent-shell-elicitation--assoc-put
+                         field :folded-into (nth 0 as-child)))
+                       (t field))))
              fields)))
 
 (cl-defun agent-shell-elicitation--parse-schema (&key requested-schema)
@@ -445,25 +548,24 @@ from no default at all, and such a checkbox is treated as having none."
 (cl-defun agent-shell-elicitation--field-answer (&key field values)
   "Return what FIELD answers given VALUES, or nil when it answers nothing.
 
-Resolves a select and its free-text companion into the one answer they
-jointly make, since only one of the two can carry it:
+Resolves a select and its free-text companion into the wire entries and
+settled display summary they jointly make:
 
-  ((:key . \"question_0_custom\")  ; the field it is sent under
-   (:type . string)                ; how to encode it
-   (:value . \"Red, teal\")         ; what goes on the wire
-   (:display . \"Red, teal\"))      ; what a settled form shows
+  ((:entries . (((:key . \"question_0_custom\")
+                 (:type . string)
+                 (:value . \"Red, teal\"))))
+   (:display . \"Red, teal\"))
 
 A typed answer to a single-select replaces the pick, matching how such
 a question reads: one choice, of which \"my own\" is one.
 
 A typed answer to a multi-select joins the ticks instead, because
-ticking boxes and adding one of your own is a single answer.  It has to
-travel as one string: agents bridging their ask-the-user tool onto
-elicitation read the companion first and return early, so a response
-carrying both loses the ticks -- verified against the Claude adapter,
-which reported back only the typed word.  Comma-joined is the shape
-that adapter builds from an array of ticks on its own, so the model
-sees no difference."
+ticking boxes and adding one of your own is a single answer.  Explicit
+`_meta' companions combine both into one string under `:custom-key'
+\(since legacy ask-the-user bridges read the companion first and return
+early); convention-linked companions (`:custom-wire-mode' `separate')
+send both the select array and the companion string separately.
+`:display' always formats option titles rather than raw `const' ids."
   (let ((type (map-elt field :type))
         (value (map-elt values (map-elt field :key)))
         (custom (map-elt values (map-elt field :custom-key))))
@@ -471,22 +573,48 @@ sees no difference."
      ((eq type 'unsupported) nil)
      ((eq type 'boolean)
       (when (agent-shell-elicitation--checkbox-answers-p field value)
-        (list (cons :key (map-elt field :key))
-              (cons :type 'boolean)
-              (cons :value value)
+        (list (cons :entries
+                    (list (list (cons :key (map-elt field :key))
+                                (cons :type 'boolean)
+                                (cons :value value))))
               (cons :display (agent-shell-elicitation--render-value field value)))))
      ((agent-shell-elicitation--value-present-p 'string custom)
-      (let ((answer (if (and (eq type 'multi-select) value)
-                        (string-join (append value (list custom)) ", ")
-                      custom)))
-        (list (cons :key (map-elt field :custom-key))
-              (cons :type 'string)
-              (cons :value answer)
-              (cons :display answer))))
+      (let ((multi-with-ticks
+             (and (eq type 'multi-select)
+                  (agent-shell-elicitation--value-present-p type value))))
+        (list
+         (cons :entries
+               (cond
+                ((and multi-with-ticks
+                      (eq (map-elt field :custom-wire-mode) 'separate))
+                 (list (list (cons :key (map-elt field :key))
+                             (cons :type 'multi-select)
+                             (cons :value value))
+                       (list (cons :key (map-elt field :custom-key))
+                             (cons :type 'string)
+                             (cons :value custom))))
+                (multi-with-ticks
+                 (list (list (cons :key (map-elt field :custom-key))
+                             (cons :type 'string)
+                             (cons :value (string-join (append value (list custom)) ", ")))))
+                (t
+                 (list (list (cons :key (map-elt field :custom-key))
+                             (cons :type 'string)
+                             (cons :value custom))))))
+         (cons :display
+               (if multi-with-ticks
+                   (string-join
+                    (append (seq-map (lambda (each)
+                                       (agent-shell-elicitation--option-title field each))
+                                     value)
+                            (list custom))
+                    ", ")
+                 custom)))))
      ((agent-shell-elicitation--value-present-p type value)
-      (list (cons :key (map-elt field :key))
-            (cons :type type)
-            (cons :value value)
+      (list (cons :entries
+                  (list (list (cons :key (map-elt field :key))
+                              (cons :type type)
+                              (cons :value value))))
             (cons :display (agent-shell-elicitation--render-value field value)))))))
 
 (defun agent-shell-elicitation--answerable (fields)
@@ -502,8 +630,8 @@ Fields with no value are omitted rather than sent as null, and so are
 fields whose type this client could not render.  Returns nil when
 nothing was answered, which serializes as an empty JSON object.
 
-A select and its free-text companion contribute one entry between them,
-see `agent-shell-elicitation--field-answer'.
+A select and its free-text companion contribute entries according to
+`agent-shell-elicitation--field-answer'.
 
 For example:
 
@@ -515,10 +643,12 @@ For example:
                 (if-let* ((answer (agent-shell-elicitation--field-answer
                                    :field field :values values)))
                     (append content
-                            (list (cons (intern (map-elt answer :key))
-                                        (agent-shell-elicitation--encode-value
-                                         (map-elt answer :type)
-                                         (map-elt answer :value)))))
+                            (seq-map (lambda (entry)
+                                       (cons (intern (map-elt entry :key))
+                                             (agent-shell-elicitation--encode-value
+                                              (map-elt entry :type)
+                                              (map-elt entry :value))))
+                                     (map-elt answer :entries)))
                   content))
               (agent-shell-elicitation--answerable fields) nil))
 
@@ -862,6 +992,32 @@ Checkboxes for a multi-select, radio buttons otherwise."
         (selected "(*)")
         (t "( )")))
 
+(defun agent-shell-elicitation--with-wrap-prefix (text prefix)
+  "Return TEXT with `wrap-prefix' set to PREFIX.
+
+For example:
+
+  (get-text-property 0 \\='wrap-prefix
+                     (agent-shell-elicitation--with-wrap-prefix \"abc\" \"  \"))
+  => \"  \""
+  (agent-shell--add-text-properties text 'wrap-prefix prefix))
+
+(defun agent-shell-elicitation--custom-description (field custom)
+  "Return CUSTOM's description for FIELD, dropping redundant prompt copies.
+
+Antigravity's companion repeats \"Optional free-form answer to: <question>\"
+verbatim beneath the options; return nil when it matches FIELD's heading.
+
+For example, when FIELD is titled \"Colour\" and CUSTOM's description is
+\"Optional free-form answer to: Colour\":
+
+  => nil"
+  (when-let* ((description (map-elt custom :description)))
+    (unless (equal description
+                   (concat "Optional free-form answer to: "
+                           (agent-shell-elicitation--field-heading field)))
+      description)))
+
 (cl-defun agent-shell-elicitation--make-option-line (&key id field value title description
                                                          action multi selected preview
                                                          preview-open)
@@ -876,36 +1032,54 @@ hangs off this option rather than becoming a control of its own: the
 disclosure glyph opens it, so the option is still a single TAB stop, and
 `display-local-help' reads the preview out without opening it.
 PREVIEW-OPEN says whether it is currently open."
-  (concat
-   agent-shell-elicitation--indent
-   (agent-shell-elicitation--make-control
-    :text (format "%s %s" (agent-shell-elicitation--marker multi selected) title)
-    :id id
-    :key (map-elt field :key)
-    :value value
-    :action action
-    :help preview
-    :keymap (if preview
-                agent-shell-elicitation-preview-map
-              agent-shell-elicitation-map)
-    :hint (pcase action
-            ('custom "type your own answer")
-            ('toggle "toggle this option")
-            (_ "pick this option")))
-   (when preview
-     ;; The same glyph every fold in the buffer uses, and no navigable
-     ;; property, so TAB passes over it to the next option.
-     (concat " " (agent-shell-elicitation--make-control
-                  :text (if preview-open "▼" "▶")
-                  :id id :key (map-elt field :key) :value value
-                  :action 'preview :navigable nil
-                  :help preview
-                  :keymap agent-shell-elicitation-preview-map
-                  :hint (if preview-open "hide this preview" "show this preview"))))
-   (when description
-     (format "\n%s    %s" agent-shell-elicitation--indent description))
-   (when (and preview preview-open)
-     (concat "\n" (agent-shell-elicitation--indent-block preview)))))
+  (let* ((marker (agent-shell-elicitation--marker multi selected))
+         (option-wrap (make-string (+ (length agent-shell-elicitation--indent)
+                                      (length marker)
+                                      1
+                                      (if (and title (string-match-p "\\`[1-9]\\. " title))
+                                          3
+                                        0))
+                                   ?\s))
+         (sub-indent (concat agent-shell-elicitation--indent "    ")))
+    (concat
+     (agent-shell-elicitation--with-wrap-prefix
+      (concat
+       agent-shell-elicitation--indent
+       (agent-shell-elicitation--make-control
+        :text (format "%s %s" marker title)
+        :id id
+        :key (map-elt field :key)
+        :value value
+        :action action
+        :help preview
+        :keymap (if preview
+                    agent-shell-elicitation-preview-map
+                  agent-shell-elicitation-map)
+        :hint (pcase action
+                ('custom "type your own answer")
+                ('toggle "toggle this option")
+                (_ "pick this option")))
+       (when preview
+         ;; The same glyph every fold in the buffer uses, and no navigable
+         ;; property, so TAB passes over it to the next option.
+         (concat " " (agent-shell-elicitation--make-control
+                      :text (if preview-open "▼" "▶")
+                      :id id :key (map-elt field :key) :value value
+                      :action 'preview :navigable nil
+                      :help preview
+                      :keymap agent-shell-elicitation-preview-map
+                      :hint (if preview-open "hide this preview" "show this preview")))))
+      option-wrap)
+     (when description
+       (concat "\n"
+               (propertize (concat sub-indent description)
+                           'font-lock-face 'agent-shell-secondary
+                           'wrap-prefix sub-indent)))
+     (when (and preview preview-open)
+       (concat "\n"
+               (agent-shell-elicitation--with-wrap-prefix
+                (agent-shell-elicitation--indent-block preview)
+                sub-indent))))))
 
 (defun agent-shell-elicitation--indent-block (text)
   "Return TEXT with every line indented to sit under an option."
@@ -953,7 +1127,7 @@ for that option the answer is the option."
                                 (agent-shell-elicitation--field-heading custom)
                                 custom-value)
                       (agent-shell-elicitation--field-heading custom)))
-            :description (map-elt custom :description)
+            :description (agent-shell-elicitation--custom-description field custom)
             :action 'custom
             :multi multi
             :selected (and custom-value t))))))
@@ -978,44 +1152,61 @@ For example, a single-select renders as:
     (*) 1. Red
     ( ) 2. Blue"
   (let ((heading (agent-shell-elicitation--field-heading field))
-        (description (map-elt field :description)))
+        (description (map-elt field :description))
+        (sub-indent (concat agent-shell-elicitation--indent "    ")))
     (string-join
      (delq nil
            (pcase (map-elt field :type)
              ((or 'single-select 'multi-select)
-              (append (list (concat agent-shell-elicitation--indent heading)
+              (append (list (propertize (concat agent-shell-elicitation--indent heading)
+                                        'font-lock-face 'agent-shell-section-heading
+                                        'wrap-prefix agent-shell-elicitation--indent)
                             (when description
-                              (concat agent-shell-elicitation--indent description)))
+                              (agent-shell-elicitation--with-wrap-prefix
+                               (concat agent-shell-elicitation--indent description)
+                               agent-shell-elicitation--indent)))
                       (agent-shell-elicitation--make-select-lines
                        :id id :field field :value value
                        :multi (eq (map-elt field :type) 'multi-select)
                        :custom custom :custom-value custom-value
                        :elicitation elicitation)))
              ('boolean
-              (list (concat agent-shell-elicitation--indent
-                            (agent-shell-elicitation--make-control
-                             :text (format "%s %s" (if (eq value t) "[x]" "[ ]") heading)
-                             :id id :key (map-elt field :key) :action 'toggle
-                             :hint "toggle this checkbox"))
+              (list (agent-shell-elicitation--with-wrap-prefix
+                     (concat agent-shell-elicitation--indent
+                             (agent-shell-elicitation--make-control
+                              :text (format "%s %s" (if (eq value t) "[x]" "[ ]") heading)
+                              :id id :key (map-elt field :key) :action 'toggle
+                              :hint "toggle this checkbox"))
+                     sub-indent)
                     (when description
-                      (concat agent-shell-elicitation--indent "    " description))))
+                      (propertize (concat sub-indent description)
+                                  'font-lock-face 'agent-shell-secondary
+                                  'wrap-prefix sub-indent))))
              ('unsupported
-              (list (concat agent-shell-elicitation--indent heading)
-                    (format "%sUnsupported field type \"%s\", left unanswered."
-                            agent-shell-elicitation--indent
-                            (map-elt field :raw-type))))
+              (list (propertize (concat agent-shell-elicitation--indent heading)
+                                'font-lock-face 'agent-shell-section-heading
+                                'wrap-prefix agent-shell-elicitation--indent)
+                    (agent-shell-elicitation--with-wrap-prefix
+                     (format "%sUnsupported field type \"%s\", left unanswered."
+                             agent-shell-elicitation--indent
+                             (map-elt field :raw-type))
+                     agent-shell-elicitation--indent)))
              (_
               (list (when description
-                      (concat agent-shell-elicitation--indent description))
-                    (concat agent-shell-elicitation--indent
-                            (agent-shell-elicitation--make-control
-                             :text (format "%s: %s" heading
-                                           (if value
-                                               (agent-shell-elicitation--render-value field value)
-                                             agent-shell-elicitation--empty-value))
-                             :id id :key (map-elt field :key) :action 'read
-                             :hint "edit this field"
-                             :keymap agent-shell-elicitation-text-field-map))))))
+                      (propertize (concat agent-shell-elicitation--indent description)
+                                  'font-lock-face 'agent-shell-secondary
+                                  'wrap-prefix agent-shell-elicitation--indent))
+                    (agent-shell-elicitation--with-wrap-prefix
+                     (concat agent-shell-elicitation--indent
+                             (agent-shell-elicitation--make-control
+                              :text (format "%s: %s" heading
+                                            (if value
+                                                (agent-shell-elicitation--render-value field value)
+                                              agent-shell-elicitation--empty-value))
+                              :id id :key (map-elt field :key) :action 'read
+                              :hint "edit this field"
+                              :keymap agent-shell-elicitation-text-field-map))
+                     agent-shell-elicitation--indent)))))
      "\n")))
 
 (defun agent-shell-elicitation--answered-p (elicitation field)
@@ -1085,8 +1276,8 @@ missing field rather than sending an invalid response."
               :hint "decline this form"))))
      "\n\n")))
 
-(defun agent-shell-elicitation--make-answer-lines (elicitation)
-  "Return one \"Question: answer\" line per question ELICITATION answered.
+(defun agent-shell-elicitation--make-answer-texts (elicitation)
+  "Return one \"Question: answer\" string per question ELICITATION answered.
 
 Read from the same answers the response carries, so a settled form and
 the wire can never disagree."
@@ -1094,11 +1285,28 @@ the wire can never disagree."
               (when-let* ((answer (agent-shell-elicitation--field-answer
                                    :field field
                                    :values (map-elt elicitation :values))))
-                (format "%s%s: %s"
-                        agent-shell-elicitation--indent
+                (format "%s: %s"
                         (agent-shell-elicitation--field-heading field)
                         (map-elt answer :display))))
             (agent-shell-elicitation--answerable (map-elt elicitation :fields))))
+
+(defun agent-shell-elicitation--make-answer-lines (elicitation)
+  "Return indented \"Question: answer\" lines for ELICITATION."
+  (seq-map (lambda (line)
+             (agent-shell-elicitation--with-wrap-prefix
+              (concat agent-shell-elicitation--indent line)
+              agent-shell-elicitation--indent))
+           (agent-shell-elicitation--make-answer-texts elicitation)))
+
+(defun agent-shell-elicitation--make-tool-call-summary (elicitation)
+  "Return an unindented Q&A summary string for ELICITATION's tool call body."
+  (pcase (map-elt elicitation :status)
+    ('answered
+     (if-let* ((answers (agent-shell-elicitation--make-answer-texts elicitation)))
+         (string-join answers "\n")
+       "Answered with no input"))
+    ('declined "Declined")
+    (_ "Cancelled")))
 
 (defun agent-shell-elicitation--make-settled-text (elicitation)
   "Return ELICITATION's body once it has been answered, declined or cancelled.
@@ -1179,7 +1387,8 @@ For example:
   (let* ((pending (eq (map-elt elicitation :status) 'pending))
          (question (when-let* ((message (map-elt elicitation :message)))
                      (propertize (concat agent-shell-elicitation--indent message)
-                                 'font-lock-face 'agent-shell-input)))
+                                 'font-lock-face 'agent-shell-input
+                                 'wrap-prefix agent-shell-elicitation--indent)))
          (sections (if pending
                        (append (agent-shell-elicitation--make-field-texts elicitation)
                                (list (agent-shell-elicitation--make-buttons elicitation)))
@@ -1235,11 +1444,15 @@ would claim a capability we do not have."
            (cons :tool-call-id tool-call-id)
            ;; The adapter emits the `tool_call' before the elicitation
            ;; referencing it, so a question already showing as that
-           ;; call's title would otherwise be rendered twice.
-           (cons :message (unless (and tool-call-id
-                                       (equal question
-                                              (map-nested-elt
-                                               state (list :tool-calls tool-call-id :title))))
+           ;; call's title would otherwise be rendered twice.  Also drop
+           ;; Antigravity's generic boilerplate message on a 1-question
+           ;; form so point lands directly on the question heading.
+           (cons :message (unless (or (and tool-call-id
+                                           (equal question
+                                                  (map-nested-elt
+                                                   state (list :tool-calls tool-call-id :title))))
+                                      (and (equal question "The agent has a question.")
+                                           (= (length (agent-shell-elicitation--answerable fields)) 1)))
                             question))
            (cons :fields fields)
            (cons :values (agent-shell-elicitation--initial-values fields))
@@ -1292,8 +1505,19 @@ Anything else -- an elicitation from an MCP server, or one scoped to a
 request rather than a session -- has no tool call behind it, so the
 settled form stays as the only record of what was asked."
   (if (agent-shell-elicitation--tool-call-records-p :state state :id id)
-      (agent-shell--delete-fragment
-       :state state :block-id (format "elicitation-%s" id))
+      (progn
+        (agent-shell--delete-fragment
+         :state state :block-id (format "elicitation-%s" id))
+        (when-let* ((elicitation (agent-shell-elicitation--get state id))
+                    (tool-call-id (map-elt elicitation :tool-call-id))
+                    (tool-call (map-nested-elt state (list :tool-calls tool-call-id))))
+          (agent-shell--save-tool-call
+           state tool-call-id
+           (list (cons :elicitation-body
+                       (agent-shell-elicitation--make-tool-call-summary elicitation))))
+          (when (map-elt tool-call :group-id)
+            (agent-shell--render-tool-call-fragment
+             :state state :tool-call-id tool-call-id))))
     (agent-shell-elicitation--render :state state :id id)))
 
 (cl-defun agent-shell-elicitation--tool-call-records-p (&key state id)

@@ -3493,6 +3493,9 @@ sent separately."
              `((rawOutput . ,raw-output)))))
          (output-text (or (and (not (string-empty-p content-text)) content-text)
                           raw-output-text
+                          (map-elt tool-call :elicitation-body)
+                          (when (member (map-elt tool-call :status) '("completed" "failed"))
+                            (agent-shell-elicitation--format-questionnaire saved-input))
                           ""))
          (diff-text (agent-shell--format-diffs-as-text (map-elt tool-call :diffs)))
          (body-text (cond
@@ -6736,8 +6739,14 @@ Returns propertized labels in :status and :title propertized."
                                (map-elt tool-call :raw-input))
                               "question"
                             (map-elt tool-call :kind))))
-           (title (when-let* ((text (agent-shell--shorten-paths
-                                     (map-elt tool-call :title)))
+           (title (when-let* ((raw-title (if (and (agent-shell-elicitation--questionnaire-p
+                                                   (map-elt tool-call :raw-input))
+                                                  (agent-shell-elicitation--generic-title-p
+                                                   (map-elt tool-call :title)))
+                                             (agent-shell-elicitation--questionnaire-title
+                                              (map-elt tool-call :raw-input))
+                                           (map-elt tool-call :title)))
+                              (text (agent-shell--shorten-paths raw-title))
                               ;; Execute commands go to body instead; use description as title.
                               ((not (equal (map-elt tool-call :kind) "execute"))))
                     ;; Strip kind prefix from title to avoid

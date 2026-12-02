@@ -1709,6 +1709,8 @@ are skipped — they have no fold indicator to act on."
   "Indent TEXT visually without affecting copied text.
 INDENT-STRING defaults to two spaces.
 Uses `line-prefix' display property so indentation is visual only.
+Any existing string `wrap-prefix' on a span keeps its hanging width
+with INDENT-STRING prepended; spans without one receive INDENT-STRING.
 
 TEXT's caller-set text properties (for example `agent-shell-markdown-frozen'
 on a pre-rendered diff) are preserved on every char — the previous
@@ -1718,10 +1720,19 @@ renderer's avoid-range checks miss header / blockquote matches
 that span a line break."
   (when text
     (let ((indent (or indent-string "  "))
-          (copy (copy-sequence text)))
-      (add-text-properties 0 (length copy)
-                           `(line-prefix ,indent wrap-prefix ,indent)
-                           copy)
+          (copy (copy-sequence text))
+          (start 0)
+          (len (length text)))
+      (put-text-property 0 len 'line-prefix indent copy)
+      (while (< start len)
+        (let ((end (next-single-property-change start 'wrap-prefix copy len))
+              (existing (get-text-property start 'wrap-prefix copy)))
+          (put-text-property start end 'wrap-prefix
+                             (if (stringp existing)
+                                 (concat indent existing)
+                               indent)
+                             copy)
+          (setq start end)))
       copy)))
 
 (defun agent-shell-ui--next-visible-navigatable ()

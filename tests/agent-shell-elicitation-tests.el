@@ -378,6 +378,173 @@ in, so an unrecognised link is left alone rather than trusted."
       (should-not (seq-find (lambda (field) (map-elt field :folded-into)) fields))
       (should-not (seq-find (lambda (field) (map-elt field :custom-key)) fields)))))
 
+(defconst agent-shell-elicitation-tests--antigravity-two-question-schema
+  '((type . "object")
+    (properties
+     (q1 (type . "string")
+         (title . "Which scope did you mean?")
+         (oneOf . [((const . "1") (title . "(Recommended) Scope A"))
+                   ((const . "2") (title . "Scope B"))]))
+     (q1_other (type . "string")
+               (title . "Other")
+               (description . "Optional free-form answer to: Which scope did you mean?"))
+     (q2 (type . "string")
+         (title . "Should discovery be opt-in?")
+         (oneOf . [((const . "1") (title . "(Recommended) Opt-in"))
+                   ((const . "2") (title . "Always on"))]))
+     (q2_other (type . "string")
+               (title . "Other")
+               (description . "Optional free-form answer to: Should discovery be opt-in?"))))
+  "Two-question schema shaped like Antigravity's `ask_question' elicitation.")
+
+(ert-deftest agent-shell-elicitation-folds-antigravity-other-field-test ()
+  "Antigravity's `qN_other' companion folds into `qN' without `_meta'."
+  (let ((fields (agent-shell-elicitation--parse-schema
+                 :requested-schema agent-shell-elicitation-tests--antigravity-two-question-schema)))
+    (should (equal (map-elt (seq-elt fields 0) :custom-key) "q1_other"))
+    (should (eq (map-elt (seq-elt fields 0) :custom-wire-mode) 'separate))
+    (should (equal (map-elt (seq-elt fields 1) :folded-into) "q1"))
+    (should (equal (map-elt (seq-elt fields 2) :custom-key) "q2_other"))
+    (should (eq (map-elt (seq-elt fields 2) :custom-wire-mode) 'separate))
+    (should (equal (map-elt (seq-elt fields 3) :folded-into) "q2")))
+  (agent-shell-elicitation-tests--with-shell (state sent bodies)
+    (agent-shell--on-request
+     :state state
+     :acp-request (agent-shell-elicitation-tests--request
+                   :id 5
+                   :message "The agent has 2 questions."
+                   :schema agent-shell-elicitation-tests--antigravity-two-question-schema))
+    (let ((body (substring-no-properties (car bodies))))
+      (should (string-match-p "( ) 1\\. (Recommended) Scope A" body))
+      (should (string-match-p "( ) 3\\. Other" body))
+      (should-not (string-match-p "Other: (empty)" body))
+      (should-not (string-match-p "Optional free-form answer to:" body)))
+    (cl-flet ((set-to (key value)
+                (agent-shell-elicitation--set-values
+                 state 5 (agent-shell-elicitation--clearing
+                          (agent-shell-elicitation--get state 5) key value))))
+      (set-to "q1" "1")
+      (should (equal (map-elt (agent-shell-elicitation--get state 5) :values)
+                     '(("q1" . "1"))))
+      (set-to "q1_other" "custom scope")
+      (should (equal (map-elt (agent-shell-elicitation--get state 5) :values)
+                     '(("q1_other" . "custom scope"))))
+      (set-to "q1" "2")
+      (should (equal (map-elt (agent-shell-elicitation--get state 5) :values)
+                     '(("q1" . "2"))))
+      (agent-shell-elicitation--submit :state state :id 5)
+      (should (equal (map-nested-elt (seq-first sent) '(:result content))
+                     '((q1 . "2")))))))
+
+(ert-deftest agent-shell-elicitation-folds-air-custom-answer-meta-test ()
+  "A companion marked under `_meta.jetbrains.air.customAnswer' folds cleanly."
+  (let* ((schema '((type . "object")
+                   (properties
+                    (question_0 (type . "string") (title . "Colour")
+                                (oneOf . [((const . "Red") (title . "Red"))
+                                          ((const . "Blue") (title . "Blue"))]))
+                    (question_0_custom
+                     (type . "string") (title . "Other")
+                     (_meta (jetbrains (air (customAnswer (questionId . "question_0")
+                                                          (isCustomAnswer . t)))))))))
+         (fields (agent-shell-elicitation--parse-schema :requested-schema schema)))
+    (should (equal (map-elt (seq-elt fields 0) :custom-key) "question_0_custom"))
+    (should (eq (map-elt (seq-elt fields 0) :custom-wire-mode) 'combine))
+    (should (equal (map-elt (seq-elt fields 1) :folded-into) "question_0"))))
+
+(ert-deftest agent-shell-elicitation-convention-other-respects-guards-test ()
+  "Convention-based `Other' folding skips required, renamed, or orphan fields."
+  (dolist (schema '(;; Required `_other' stays standalone.
+                    ((type . "object")
+                     (properties
+                      (q1 (type . "string") (title . "Pick")
+                          (oneOf . [((const . "1") (title . "One"))]))
+                      (q1_other (type . "string") (title . "Other")))
+                     (required . ["q1_other"]))
+                    ;; Title other than "Other" stays standalone.
+                    ((type . "object")
+                     (properties
+                      (q1 (type . "string") (title . "Pick")
+                          (oneOf . [((const . "1") (title . "One"))]))
+                      (q1_other (type . "string") (title . "Notes"))))
+                    ;; Orphan `q1_other' (e.g. 0-option Antigravity question) stays standalone.
+                    ((type . "object")
+                     (properties
+                      (q1_other (type . "string") (title . "Other"))))))
+    (let ((fields (agent-shell-elicitation--parse-schema :requested-schema schema)))
+      (should-not (seq-find (lambda (field) (map-elt field :folded-into)) fields))
+      (should-not (seq-find (lambda (field) (map-elt field :custom-key)) fields)))))
+
+(ert-deftest agent-shell-elicitation-antigravity-multi-select-wire-and-display-test ()
+  "Convention-linked multi-select sends separate fields while displaying titles."
+  (let ((schema '((type . "object")
+                  (properties
+                   (q1 (type . "array")
+                       (title . "Pick any")
+                       (items . ((anyOf . [((const . "1") (title . "Alpha"))
+                                           ((const . "2") (title . "Beta"))]))))
+                   (q1_other (type . "string")
+                             (title . "Other")
+                             (description . "Optional free-form answer to: Pick any"))))))
+    (agent-shell-elicitation-tests--with-shell (state sent bodies)
+      (agent-shell--on-request
+       :state state
+       :acp-request (agent-shell-elicitation-tests--request :id 5 :schema schema))
+      (agent-shell-elicitation--set-value state 5 "q1" '("1" "2"))
+      (agent-shell-elicitation--set-value state 5 "q1_other" "Gamma")
+      (agent-shell-elicitation--submit :state state :id 5)
+      (should (equal (map-nested-elt (seq-first sent) '(:result content))
+                     '((q1 . ["1" "2"]) (q1_other . "Gamma"))))
+      (let ((settled (substring-no-properties (car bodies))))
+        (should (string-match-p "Pick any: Alpha, Beta, Gamma" settled)))))
+  ;; Legacy `_meta._askUserQuestionCustomAnswer' keeps combined wire encoding
+  ;; while rendering option titles in the settled summary.
+  (let ((legacy-schema
+         '((type . "object")
+           (properties
+            (question_0 (type . "array") (title . "Pick")
+                        (items . ((anyOf . [((const . "a") (title . "Alpha"))
+                                            ((const . "b") (title . "Beta"))]))))
+            (question_0_custom
+             (type . "string") (title . "Other")
+             (_meta (_askUserQuestionCustomAnswer
+                     (questionId . "question_0") (isCustomAnswer . t))))))))
+    (agent-shell-elicitation-tests--with-shell (state sent bodies)
+      (agent-shell--on-request
+       :state state
+       :acp-request (agent-shell-elicitation-tests--request :id 6 :schema legacy-schema))
+      (agent-shell-elicitation--set-value state 6 "question_0" '("a"))
+      (agent-shell-elicitation--set-value state 6 "question_0_custom" "teal")
+      (agent-shell-elicitation--submit :state state :id 6)
+      (should (equal (map-nested-elt (seq-first sent) '(:result content))
+                     '((question_0_custom . "a, teal"))))
+      (should (string-match-p "Pick: Alpha, teal"
+                              (substring-no-properties (car bodies)))))))
+
+(ert-deftest agent-shell-elicitation-antigravity-single-question-skips-boilerplate-message-test ()
+  "Single-question Antigravity form drops boilerplate message, multi-question keeps it."
+  (agent-shell-elicitation-tests--with-shell (state sent bodies)
+    (agent-shell--on-request
+     :state state
+     :acp-request (agent-shell-elicitation-tests--request
+                   :id 5
+                   :message "The agent has a question."
+                   :schema '((type . "object")
+                             (properties
+                              (q1 (type . "string") (title . "Which colour?")
+                                  (oneOf . [((const . "1") (title . "Red"))]))
+                              (q1_other (type . "string") (title . "Other"))))))
+    (should-not (string-match-p "The agent has a question\\."
+                                (substring-no-properties (car bodies))))
+    (agent-shell--on-request
+     :state state
+     :acp-request (agent-shell-elicitation-tests--request
+                   :id 6
+                   :message "The agent has 2 questions."
+                   :schema agent-shell-elicitation-tests--antigravity-two-question-schema))
+    (should (string-match-p "The agent has 2 questions\\."
+                            (substring-no-properties (car bodies))))))
+
 
 ;;; Response encoding
 
@@ -1443,6 +1610,137 @@ stored, but not which one the agent asked most recently."
     (goto-char (point-min))
     (agent-shell-elicitation-decline)
     (should (equal (map-elt (seq-first sent) :request-id) 6))))
+
+(ert-deftest agent-shell-elicitation-questionnaire-title-and-settled-tool-call-body-test ()
+  "Questionnaire tool calls use question titles and retain settled Q&A bodies."
+  (let* ((one-q-input '((questions
+                         . [((is_multi_select)
+                             (options . ["Red" "Blue"])
+                             (question . "Which colour?"))])))
+         (two-q-input '((questions
+                         . [((is_multi_select)
+                             (options . ["Scope A" "Scope B"])
+                             (question . "Which scope did you mean?"))
+                            ((is_multi_select)
+                             (options . ["Opt-in" "Always on"])
+                             (question . "Should discovery be opt-in?"))]))))
+    ;; Generic "Run ask_question" becomes the question text (+N more when multiple).
+    (cl-flet ((tc-label (title raw-input)
+                (let ((res (agent-shell-make-tool-call-label
+                            (list (cons :tool-calls
+                                        (list (cons "t1" (list (cons :status "completed")
+                                                               (cons :kind "other")
+                                                               (cons :title title)
+                                                               (cons :raw-input raw-input))))))
+                            "t1")))
+                  (cons (substring-no-properties (map-elt res :status))
+                        (substring-no-properties (map-elt res :title))))))
+      (should (equal (tc-label "Run ask_question" one-q-input)
+                     '("✓ Question" . "Which colour?")))
+      (should (equal (tc-label "Run ask_question" two-q-input)
+                     '("✓ Question" . "Which scope did you mean? (+1 more)")))
+      (should (equal (tc-label "Which colour?" one-q-input)
+                     '("✓ Question" . "Which colour?")))
+      (should (equal (tc-label "Asking for your input" two-q-input)
+                     '("✓ Question" . "Asking for your input"))))
+    ;; Settling saves :elicitation-body on the tool call and re-renders when grouped.
+    (agent-shell-elicitation-tests--with-shell (state sent bodies)
+      (let (deleted rendered-tcs)
+        (cl-letf (((symbol-function 'agent-shell--delete-fragment)
+                   (lambda (&rest args) (push (plist-get args :block-id) deleted)))
+                  ((symbol-function 'agent-shell--render-tool-call-fragment)
+                   (lambda (&rest args) (push (plist-get args :tool-call-id) rendered-tcs))))
+          (map-put! state :tool-calls
+                    (list (cons "t1" (list (cons :title "Run ask_question")
+                                           (cons :kind "other")
+                                           (cons :status "completed")
+                                           (cons :group-id "activity-1")
+                                           (cons :raw-input two-q-input)))))
+          (agent-shell--on-request
+           :state state
+           :acp-request (agent-shell-elicitation-tests--request
+                         :id 5 :tool-call-id "t1"
+                         :message "The agent has 2 questions."
+                         :schema agent-shell-elicitation-tests--antigravity-two-question-schema))
+          (agent-shell-elicitation--set-value state 5 "q1" "1")
+          (agent-shell-elicitation--respond :state state :id 5 :action 'accept)
+          (should (equal deleted '("elicitation-5")))
+          (should (equal rendered-tcs '("t1")))
+          (let ((tc (map-nested-elt state '(:tool-calls "t1"))))
+            (should (equal (map-elt tc :elicitation-body)
+                           "Which scope did you mean?: (Recommended) Scope A"))
+            (should (equal (agent-shell--tool-call-body tc)
+                           "Which scope did you mean?: (Recommended) Scope A"))
+            ;; Agent-provided :content (e.g. Claude) takes precedence over :elicitation-body.
+            (should (equal (agent-shell--tool-call-body
+                            (cons (cons :content [((type . "content")
+                                                   (content (type . "text")
+                                                            (text . "Claude prose answers")))])
+                                  tc))
+                           "Claude prose answers")))
+          ;; Decline and cancel summaries are also recorded.
+          (map-put! state :tool-calls
+                    (list (cons "t2" (list (cons :status "completed")
+                                           (cons :raw-input one-q-input)))))
+          (agent-shell--on-request
+           :state state
+           :acp-request (agent-shell-elicitation-tests--request
+                         :id 6 :tool-call-id "t2"
+                         :schema '((type . "object") (properties . ((q1 (type . "string")))))))
+          (agent-shell-elicitation--respond :state state :id 6 :action 'decline)
+          (should (equal (map-nested-elt state '(:tool-calls "t2" :elicitation-body))
+                         "Declined"))
+          (agent-shell--on-request
+           :state state
+           :acp-request (agent-shell-elicitation-tests--request
+                         :id 7 :tool-call-id "t2"
+                         :schema '((type . "object") (properties . ((q1 (type . "string")))))))
+          (agent-shell-elicitation--respond :state state :id 7 :action 'cancel)
+          (should (equal (map-nested-elt state '(:tool-calls "t2" :elicitation-body))
+                         "Cancelled")))))
+    ;; Restored completed tool call without :content or :elicitation-body formats prose questions.
+    (should (equal (agent-shell--tool-call-body
+                    (list (cons :status "completed")
+                          (cons :kind "other")
+                          (cons :raw-input two-q-input)))
+                   "1. Which scope did you mean?\n2. Should discovery be opt-in?"))
+    ;; In-progress call without content or elicitation body stays quiet.
+    (should-not (agent-shell--tool-call-body
+                 (list (cons :status "in_progress")
+                       (cons :kind "other")
+                       (cons :raw-input two-q-input))))))
+
+(ert-deftest agent-shell-elicitation-form-styling-and-wrap-prefix-test ()
+  "Form headings, option descriptions, and hanging wrap-prefixes are styled properly."
+  (let ((schema `((type . "object")
+                  (properties
+                   (colour (type . "string") (title . "Colour")
+                           (oneOf . [,@(mapcar (lambda (n)
+                                                 `((const . ,(format "%d" n))
+                                                   (title . ,(format "Opt %d" n))
+                                                   ,@(when (= n 1)
+                                                       '((description . "First colour choice")))))
+                                               (number-sequence 1 10))]))))))
+    (agent-shell-elicitation-tests--with-shell (state sent bodies)
+      (agent-shell--on-request
+       :state state
+       :acp-request (agent-shell-elicitation-tests--request :id 5 :schema schema))
+      (with-temp-buffer
+        (insert (car bodies))
+        (agent-shell-elicitation-tests--goto-line-text "Colour")
+        (should (eq (get-text-property (+ (point) 4) 'font-lock-face)
+                    'agent-shell-section-heading))
+        (should (equal (get-text-property (+ (point) 4) 'wrap-prefix) "    "))
+        (agent-shell-elicitation-tests--goto-line-text "( ) 1. Opt 1")
+        ;; 4 indent + 3 marker + 1 space + 3 "1. " = 11 spaces
+        (should (equal (get-text-property (+ (point) 4) 'wrap-prefix) (make-string 11 ?\s)))
+        (agent-shell-elicitation-tests--goto-line-text "First colour choice")
+        (should (eq (get-text-property (+ (point) 8) 'font-lock-face)
+                    'agent-shell-secondary))
+        (should (equal (get-text-property (+ (point) 8) 'wrap-prefix) (make-string 8 ?\s)))
+        (agent-shell-elicitation-tests--goto-line-text "( ) Opt 10")
+        ;; 4 indent + 3 marker + 1 space = 8 spaces
+        (should (equal (get-text-property (+ (point) 4) 'wrap-prefix) (make-string 8 ?\s)))))))
 
 (provide 'agent-shell-elicitation-tests)
 

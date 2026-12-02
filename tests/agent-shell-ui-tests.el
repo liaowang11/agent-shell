@@ -240,6 +240,18 @@ pays for it on each insertion (see PR #897)."
       (should (equal "  " (get-text-property i 'line-prefix out)))
       (should (equal "  " (get-text-property i 'wrap-prefix out))))))
 
+(ert-deftest agent-shell-ui-indent-text-prepends-existing-wrap-prefix ()
+  (let* ((input (concat
+                 (propertize "    (*) 1. Long option" 'wrap-prefix "           ")
+                 "\n"
+                 "plain line"))
+         (out (agent-shell-ui--indent-text input "  ")))
+    (dotimes (i (length out))
+      (should (equal "  " (get-text-property i 'line-prefix out))))
+    (should (equal "             " (get-text-property 0 'wrap-prefix out)))
+    (should (equal "             " (get-text-property 15 'wrap-prefix out)))
+    (should (equal "  " (get-text-property (string-match "plain line" out) 'wrap-prefix out)))))
+
 
 (defun agent-shell-ui-tests--make-buffer-with-fragments (fragments)
   "Create a temp buffer with FRAGMENTS inserted.
