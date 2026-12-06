@@ -1651,6 +1651,7 @@ through to `acp-make-client')."
         (cons :supports-session-index nil)
         (cons :supports-session-batch-get nil)
         (cons :supports-steering nil)
+        (cons :supports-auto-review nil)
         (cons :resume-session-id nil)
         (cons :failure nil)
         (cons :status nil)
@@ -4921,6 +4922,8 @@ around this call to reflect whether the update arrived out of turn."
            (let* ((tool-call-id (map-nested-elt acp-notification '(params update toolCallId)))
                   (content (map-nested-elt acp-notification '(params update content)))
                   (meta (map-nested-elt acp-notification '(params update _meta)))
+                  (auto-review (agent-shell-antigravity--extract-auto-review
+                                (list (map-nested-elt acp-notification '(params _meta)) meta)))
                   (display-terminal-p (agent-shell--display-terminal-tool-call-p content meta))
                   (terminal-output (map-nested-elt acp-notification '(params update _meta terminal_output data)))
                   (terminal-exit-code (or (map-nested-elt acp-notification '(params update _meta terminal_exit exit_code))
@@ -4950,6 +4953,11 @@ around this call to reflect whether the update arrived out of turn."
                             (cons :content content)
                             (cons :locations (map-nested-elt acp-notification '(params update locations)))
                             (cons :raw-input (map-nested-elt acp-notification '(params update rawInput))))
+                      (when auto-review
+                        (list (cons :auto-review
+                                    (agent-shell-antigravity--merge-auto-review
+                                     (map-nested-elt state (list :tool-calls tool-call-id :auto-review))
+                                     auto-review))))
                       (when display-terminal-p
                         (list (cons :display-terminal-p t)))
                       (when terminal-output
@@ -5318,6 +5326,8 @@ around this call to reflect whether the update arrived out of turn."
                   (old-tool-call (map-nested-elt state `(:tool-calls ,tool-call-id)))
                   (content (map-nested-elt acp-notification '(params update content)))
                   (meta (map-nested-elt acp-notification '(params update _meta)))
+                  (auto-review (agent-shell-antigravity--extract-auto-review
+                                (list (map-nested-elt acp-notification '(params _meta)) meta)))
                   (display-terminal-p (agent-shell--display-terminal-tool-call-p content meta))
                   (new-terminal-output (map-nested-elt acp-notification '(params update _meta terminal_output data)))
                   (terminal-output (when new-terminal-output
@@ -5370,6 +5380,11 @@ around this call to reflect whether the update arrived out of turn."
                       ;; Why a failed call never ran (claude-agent-acp).
                       (when-let* ((kind (map-elt (map-elt meta 'claudeCode) 'nonExecutionKind)))
                         (list (cons :non-execution-kind kind)))
+                      (when auto-review
+                        (list (cons :auto-review
+                                    (agent-shell-antigravity--merge-auto-review
+                                     (map-elt old-tool-call :auto-review)
+                                     auto-review))))
                       (when display-terminal-p
                         (list (cons :display-terminal-p t)))
                       ;; claude-agent-acp's AIR `asyncTasks' marker: the
@@ -5688,85 +5703,97 @@ Claude Code asks that a stray keystroke not approve the request."
 (cl-defun agent-shell--dispatch-request (&key state acp-request)
   "Handle ACP-REQUEST using STATE, as `agent-shell--on-request' bound it."
   (cond ((equal (map-elt acp-request 'method) "session/request_permission")
-         (agent-shell--save-tool-call
-          state (map-nested-elt acp-request '(params toolCall toolCallId))
-          (append (list (cons :title (map-nested-elt acp-request '(params toolCall title)))
-                        (cons :status (map-nested-elt acp-request '(params toolCall status)))
-                        (cons :kind (map-nested-elt acp-request '(params toolCall kind)))
-                        (cons :permission-request-id (map-elt acp-request 'id))
-                        (cons :permission-actions (agent-shell--make-permission-actions
-                                                   (map-nested-elt acp-request '(params options))
-                                                   (agent-shell--permission-default-to-no-p acp-request))))
-                  ;; claude-agent-acp marks a request that a stray keystroke
-                  ;; must not approve, and gives its reason, in the AIR
-                  ;; permission record.
-                  (when (agent-shell--permission-default-to-no-p acp-request)
-                    (list (cons :permission-default-to-no t)))
-                  (when-let* ((description (map-nested-elt
-                                            acp-request
-                                            '(params _meta jetbrains air permission description)))
-                              ((stringp description))
-                              ((not (string-empty-p description))))
-                    (list (cons :permission-description description)))
-                  (when-let* ((raw-input (map-nested-elt acp-request '(params toolCall rawInput))))
-                    (list (cons :raw-input raw-input)))
-                  (when-let* ((content (map-nested-elt acp-request '(params toolCall content))))
-                    (list (cons :content content)))
-                  (when-let* ((locations (map-nested-elt acp-request '(params toolCall locations))))
-                    (list (cons :locations locations)))
-                  (when-let* ((diffs (agent-shell--make-diff-infos
-                                      :acp-tool-call (map-nested-elt acp-request '(params toolCall)))))
-                    (list (cons :diffs diffs)))))
          (let* ((tool-call-id (map-nested-elt acp-request '(params toolCall toolCallId)))
-                (permission-handled
-                 (and (functionp agent-shell-permission-responder-function)
-                      (funcall agent-shell-permission-responder-function
-                               (list (cons :tool-call (map-nested-elt state (list :tool-calls tool-call-id)))
-                                     (cons :options (agent-shell--make-permission-actions
+                (old-tool-call (map-nested-elt state (list :tool-calls tool-call-id)))
+                (auto-review (agent-shell-antigravity--extract-auto-review
+                              (list (map-nested-elt acp-request '(params toolCall _meta))
+                                    (map-nested-elt acp-request '(params _meta)))
+                              'escalated)))
+           (agent-shell--save-tool-call
+            state tool-call-id
+            (append (list (cons :title (map-nested-elt acp-request '(params toolCall title)))
+                          (cons :status (map-nested-elt acp-request '(params toolCall status)))
+                          (cons :kind (map-nested-elt acp-request '(params toolCall kind)))
+                          (cons :permission-request-id (map-elt acp-request 'id))
+                          (cons :permission-actions (agent-shell--make-permission-actions
                                                      (map-nested-elt acp-request '(params options))
-                                                     (agent-shell--permission-default-to-no-p acp-request)))
-                                     (cons :respond (lambda (option-id)
-                                                      (agent-shell--send-permission-response
-                                                       :client (map-elt state :client)
-                                                       :request-id (map-elt acp-request 'id)
-                                                       :option-id option-id
-                                                       :state state
-                                                       :tool-call-id tool-call-id)
-                                                      t)))))))
-           (unless permission-handled
-             (when-let* ((raw-plan (map-nested-elt acp-request '(params toolCall rawInput plan)))
-                         (block-id (concat tool-call-id "-plan"))
-                         (text (agent-shell--plan-content-text raw-plan))
-                         ((agent-shell--plan-signal-new-p state block-id text)))
-               (agent-shell--update-fragment
-                :state state
-                :block-id block-id
-                :label-left (propertize "Proposed plan" 'font-lock-face 'agent-shell-section-heading)
-                :body (agent-shell--format-plan raw-plan)
-                :expanded t
-                :above-last-prompt (not (agent-shell--active-requests-p state))))
-             (agent-shell--render-permission-fragment state tool-call-id)
-             (when-let* ((row (agent-shell--subagent-row state))
-                         ((agent-shell--note-subagent-activity
-                           state `((:kind . permission) (:id . ,tool-call-id)
-                                   (:block-id . ,(format "permission-%s" tool-call-id))))))
-               (agent-shell--refresh-subagent-row state row))
-             (agent-shell-jump-to-latest-permission-button-row)
-             (when-let* (((map-elt state :buffer))
-                         (viewport-buffer (agent-shell-viewport--buffer
-                                           :shell-buffer (map-elt state :buffer)
-                                           :existing-only t)))
-               (with-current-buffer viewport-buffer
-                 (agent-shell-jump-to-latest-permission-button-row)))
-             (let ((data (list (cons :request-id (map-elt acp-request 'id))
-                               (cons :tool-call-id tool-call-id)
-                               (cons :tool-call (map-nested-elt state (list :tool-calls tool-call-id)))
-                               (cons :meta (map-nested-elt acp-request '(params _meta))))))
-               (agent-shell--emit-event
-                :event 'permission-request
-                :data data)
-               (agent-shell--start-idle-timer :event 'permission-request :data data))
-             (agent-shell--activity-group-note-entry-type state "session/request_permission"))))
+                                                     (agent-shell--permission-default-to-no-p acp-request))))
+                    ;; claude-agent-acp marks a request that a stray keystroke
+                    ;; must not approve, and gives its reason, in the AIR
+                    ;; permission record.
+                    (when (agent-shell--permission-default-to-no-p acp-request)
+                      (list (cons :permission-default-to-no t)))
+                    (when-let* ((description (map-nested-elt
+                                              acp-request
+                                              '(params _meta jetbrains air permission description)))
+                                ((stringp description))
+                                ((not (string-empty-p description))))
+                      (list (cons :permission-description description)))
+                    (when auto-review
+                      (list (cons :auto-review
+                                  (agent-shell-antigravity--merge-auto-review
+                                   (map-elt old-tool-call :auto-review)
+                                   auto-review))))
+                    (when-let* ((raw-input (map-nested-elt acp-request '(params toolCall rawInput))))
+                      (list (cons :raw-input raw-input)))
+                    (when-let* ((content (map-nested-elt acp-request '(params toolCall content))))
+                      (list (cons :content content)))
+                    (when-let* ((locations (map-nested-elt acp-request '(params toolCall locations))))
+                      (list (cons :locations locations)))
+                    (when-let* ((diffs (agent-shell--make-diff-infos
+                                        :acp-tool-call (map-nested-elt acp-request '(params toolCall)))))
+                      (list (cons :diffs diffs)))))
+           (when (and auto-review (map-elt old-tool-call :group-id))
+             (agent-shell--render-tool-call-fragment :state state :tool-call-id tool-call-id))
+           (let ((permission-handled
+                  (and (functionp agent-shell-permission-responder-function)
+                       (funcall agent-shell-permission-responder-function
+                                (list (cons :tool-call (map-nested-elt state (list :tool-calls tool-call-id)))
+                                      (cons :options (agent-shell--make-permission-actions
+                                                      (map-nested-elt acp-request '(params options))
+                                                      (agent-shell--permission-default-to-no-p acp-request)))
+                                      (cons :respond (lambda (option-id)
+                                                       (agent-shell--send-permission-response
+                                                        :client (map-elt state :client)
+                                                        :request-id (map-elt acp-request 'id)
+                                                        :option-id option-id
+                                                        :state state
+                                                        :tool-call-id tool-call-id)
+                                                       t)))))))
+             (unless permission-handled
+               (when-let* ((raw-plan (map-nested-elt acp-request '(params toolCall rawInput plan)))
+                           (block-id (concat tool-call-id "-plan"))
+                           (text (agent-shell--plan-content-text raw-plan))
+                           ((agent-shell--plan-signal-new-p state block-id text)))
+                 (agent-shell--update-fragment
+                  :state state
+                  :block-id block-id
+                  :label-left (propertize "Proposed plan" 'font-lock-face 'agent-shell-section-heading)
+                  :body (agent-shell--format-plan raw-plan)
+                  :expanded t
+                  :above-last-prompt (not (agent-shell--active-requests-p state))))
+               (agent-shell--render-permission-fragment state tool-call-id)
+               (when-let* ((row (agent-shell--subagent-row state))
+                           ((agent-shell--note-subagent-activity
+                             state `((:kind . permission) (:id . ,tool-call-id)
+                                     (:block-id . ,(format "permission-%s" tool-call-id))))))
+                 (agent-shell--refresh-subagent-row state row))
+               (agent-shell-jump-to-latest-permission-button-row)
+               (when-let* (((map-elt state :buffer))
+                           (viewport-buffer (agent-shell-viewport--buffer
+                                             :shell-buffer (map-elt state :buffer)
+                                             :existing-only t)))
+                 (with-current-buffer viewport-buffer
+                   (agent-shell-jump-to-latest-permission-button-row)))
+               (let ((data (list (cons :request-id (map-elt acp-request 'id))
+                                 (cons :tool-call-id tool-call-id)
+                                 (cons :tool-call (map-nested-elt state (list :tool-calls tool-call-id)))
+                                 (cons :meta (map-nested-elt acp-request '(params _meta))))))
+                 (agent-shell--emit-event
+                  :event 'permission-request
+                  :data data)
+                 (agent-shell--start-idle-timer :event 'permission-request :data data))
+               (agent-shell--activity-group-note-entry-type state "session/request_permission")))))
         ((equal (map-elt acp-request 'method) "fs/read_text_file")
          (agent-shell--on-fs-read-text-file-request
           :state state
@@ -7051,6 +7078,8 @@ Returns propertized labels in :status and :title propertized."
                           (or (agent-shell--shorten-paths (agent-shell--tool-call-path tool-call))
                               stripped)
                         stripped))))
+           (auto-review-badge (agent-shell-antigravity--format-auto-review-badge
+                               (map-elt tool-call :auto-review)))
            (description (or (agent-shell--shorten-paths
                              (map-elt tool-call :description))
                             ;; Fall back to the first line of the command when
@@ -7064,7 +7093,11 @@ Returns propertized labels in :status and :title propertized."
                                :buffer (map-elt state :buffer)
                                ;; Indicator, separator, group indent and
                                ;; continuation marker when fringes are absent.
-                               :reserved (+ (string-width (or status "")) 6)))))
+                               :reserved (+ (string-width (or status ""))
+                                            (if auto-review-badge
+                                                (1+ (string-width auto-review-badge))
+                                              0)
+                                            6)))))
            ;; Append a "+N -M" diff summary to edit titles.
            (stats (agent-shell--format-diffs-line-stats (map-elt tool-call :diffs)))
            (label (cond ((and title description
@@ -7085,11 +7118,11 @@ Returns propertized labels in :status and :title propertized."
                          (agent-shell--propertize-tool-call-title
                           :title title :kind (map-elt tool-call :kind)))
                         (description
-                         (propertize description 'font-lock-face 'default)))))
+                         (propertize description 'font-lock-face 'default))))
+           (title-parts (delq nil (list label stats auto-review-badge))))
       `((:status . ,status)
-        (:title . ,(if (and label stats)
-                       (concat label " " stats)
-                     (or label stats)))))))
+        (:title . ,(when title-parts
+                     (string-join title-parts " ")))))))
 
 (defun agent-shell--format-plan (entries)
   "Format plan ENTRIES for shell rendering.
@@ -11450,6 +11483,8 @@ Must provide ON-INITIATED (lambda ())."
                    ;; `agentCapabilities'.  See `agent-shell-steering-supported-p'.
                    (map-put! agent-shell--state :supports-steering
                              (eq (map-nested-elt acp-response '(_meta steering supported)) t))
+                   (map-put! agent-shell--state :supports-auto-review
+                             (agent-shell-antigravity--auto-review-advertised-p acp-response))
                    ;; A fork point rides the AIR extension's `_meta', so an
                    ;; agent that never advertised the extension ignores it and
                    ;; forks the latest turn instead.  See
@@ -11488,9 +11523,11 @@ Must provide ON-INITIATED (lambda ())."
                       ;; what it is to a reader of this block, even though the
                       ;; wire carries it elsewhere.
                       :body (agent-shell--format-agent-capabilities
-                             (if (map-elt agent-shell--state :supports-steering)
-                                 (append agent-capabilities '((steering . t)))
-                               agent-capabilities))))
+                             (append agent-capabilities
+                                     (when (map-elt agent-shell--state :supports-steering)
+                                       '((steering . t)))
+                                     (when (map-elt agent-shell--state :supports-auto-review)
+                                       '((autoReview . t)))))))
                    (agent-shell--emit-event :event 'init-handshake))
                  (funcall on-initiated))
    :on-failure (agent-shell--make-bootstrap-failure-handler
@@ -15060,10 +15097,15 @@ For example:
                                    (agent-shell-interrupt t))))
                    map))
          (title (agent-shell--permission-title :tool-call tool-call))
-         ;; Only a request that defaults to no shows its reason: the agent
-         ;; sends one with many ordinary requests too.
-         (reason (when (map-elt tool-call :permission-default-to-no)
-                   (map-elt tool-call :permission-description)))
+         ;; Only a request that defaults to no shows its AIR reason: the
+         ;; agent sends one with many ordinary requests too.
+         (reason-parts (delq nil
+                             (list (when (map-elt tool-call :permission-default-to-no)
+                                     (map-elt tool-call :permission-description))
+                                   (agent-shell-antigravity--format-auto-review-reason
+                                    (map-elt tool-call :auto-review)))))
+         (reason (when reason-parts
+                   (string-join reason-parts "\n")))
          (diff-button (when (map-elt tool-call :diffs)
                         (agent-shell--make-permission-button
                          :text "View (v)"
