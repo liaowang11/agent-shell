@@ -261,172 +261,120 @@ Uses `agent-shell-antigravity-authentication' for authentication configuration."
                                        '(:foreground "#5B3FD9" :inherit fixed-pitch)))))
 
 (defun agent-shell-antigravity--auto-review-advertised-p (acp-response)
-  "Return non-nil if ACP-RESPONSE advertises `autoReview' capability.
+  "Return non-nil if ACP-RESPONSE advertises the `autoReview' capability.
 
-Checks `agentCapabilities._meta.antigravity.autoReview' in the
-`initialize' response.
+Antigravity sets `agentCapabilities._meta.antigravity.autoReview' to
+true in its `initialize' response.  `acp--parse-json' reads JSON false,
+null and {} as nil, so those count as not advertised.
 
   (agent-shell-antigravity--auto-review-advertised-p
    \\='((agentCapabilities (_meta (antigravity (autoReview . t))))))
   ;; => t"
-  (when-let* ((antigravity (map-nested-elt acp-response '(agentCapabilities _meta antigravity)))
-              ((listp antigravity))
-              (pair (assq 'autoReview antigravity)))
-    (not (memq (cdr pair) '(:false :null)))))
+  (and (map-nested-elt acp-response '(agentCapabilities _meta antigravity autoReview))
+       t))
 
 (defun agent-shell-antigravity--non-empty-string (value)
   "Return trimmed VALUE when it is a non-empty string, else nil.
 
-  (agent-shell-antigravity--non-empty-string \"  safe-read  \")
-  ;; => \"safe-read\""
+  (agent-shell-antigravity--non-empty-string \"  default_fallback  \")
+  ;; => \"default_fallback\""
   (when (stringp value)
     (let ((trimmed (string-trim value)))
       (unless (string-empty-p trimmed)
         trimmed))))
 
-(defun agent-shell-antigravity--meta-auto-review (meta)
-  "Return the raw `autoReview' payload from META, if present.
+(defun agent-shell-antigravity--parse-auto-review (meta)
+  "Parse the `antigravity.autoReview' object in META, a `_meta' alist.
 
-Checks `antigravity.autoReview' first and falls back to `autoReview'.
+Antigravity 1.5.25 in auto mode sends, on an escalated tool call:
 
-  (agent-shell-antigravity--meta-auto-review
-   \\='((antigravity (autoReview (decision . \"escalated\")))))
-  ;; => ((decision . \"escalated\"))"
-  (when (listp meta)
-    (or (map-nested-elt meta '(antigravity autoReview))
-        (map-elt meta 'autoReview))))
+  {\"decision\": \"escalated\", \"mode\": \"auto\",
+   \"trigger\": {\"type\": \"default_fallback\"}}
 
-(defun agent-shell-antigravity--parse-auto-review-decision (raw)
-  "Parse the auto-review decision from RAW alist.
-
-Returns `auto-approved', `escalated', or nil.
-
-  (agent-shell-antigravity--parse-auto-review-decision
-   \\='((decision . \"auto_approved\")))
-  ;; => auto-approved"
-  (let ((value (or (map-elt raw 'decision)
-                   (map-elt raw 'outcome)
-                   (map-elt raw 'status)
-                   (map-elt raw 'verdict)
-                   (map-elt raw 'action))))
-    (cond
-     ((stringp value)
-      (pcase (downcase (string-trim value))
-        ((or "auto_approved" "auto-approved" "autoapproved" "approved" "allow")
-         'auto-approved)
-        ((or "escalated" "escalate" "ask" "review" "needs_review" "require_review" "prompt")
-         'escalated)))
-     ((eq (map-elt raw 'escalated) t) 'escalated)
-     ((eq (map-elt raw 'autoApproved) t) 'auto-approved)
-     ((eq (map-elt raw 'autoApproved) :false) 'escalated)
-     ((eq (map-elt raw 'escalated) :false) 'auto-approved))))
-
-(defun agent-shell-antigravity--parse-auto-review (raw &optional default-decision)
-  "Parse RAW `autoReview' alist into an internal alist.
-
-Returns an alist with any of `:decision', `:trigger', and `:reason', or
-nil if no recognized fields are present.  An explicit trigger without a
-decision defaults to `escalated'; otherwise, when DEFAULT-DECISION is
-non-nil and a reason is present without an explicit decision,
-DEFAULT-DECISION is used.
+Approved tool calls carry no `autoReview' object.  Returns an alist
+with `:decision' (`escalated', or any other decision string as sent)
+and `:trigger' (the trigger type), or nil when META has no decision.
 
   (agent-shell-antigravity--parse-auto-review
-   \\='((decision . \"escalated\") (trigger . \"shell-exec\")))
-  ;; => ((:decision . escalated) (:trigger . \"shell-exec\"))"
-  (when (and (listp raw) (consp (car-safe raw)))
-    (let* ((trigger (agent-shell-antigravity--non-empty-string
-                     (or (map-elt raw 'trigger)
-                         (map-elt raw 'escalationTrigger))))
-           (reason (agent-shell-antigravity--non-empty-string
-                    (or (map-elt raw 'reason)
-                        (map-elt raw 'explanation)
-                        (map-elt raw 'message)
-                        (map-elt raw 'summary))))
-           (decision (or (agent-shell-antigravity--parse-auto-review-decision raw)
-                         (when trigger 'escalated)
-                         (when (and default-decision reason)
-                           default-decision))))
+   \\='((antigravity (autoReview (decision . \"escalated\")
+                                (mode . \"auto\")
+                                (trigger (type . \"default_fallback\"))))))
+  ;; => ((:decision . escalated) (:trigger . \"default_fallback\"))"
+  (when-let* ((raw (and (consp meta)
+                        (map-nested-elt meta '(antigravity autoReview))))
+              ((consp raw))
+              (decision (agent-shell-antigravity--non-empty-string
+                         (map-elt raw 'decision))))
+    (let* ((trigger-raw (map-elt raw 'trigger))
+           (trigger (agent-shell-antigravity--non-empty-string
+                     (if (consp trigger-raw)
+                         (map-elt trigger-raw 'type)
+                       trigger-raw))))
       (delq nil
-            (list (when decision (cons :decision decision))
-                  (when trigger (cons :trigger trigger))
-                  (when reason (cons :reason reason)))))))
+            (list (cons :decision (if (equal decision "escalated")
+                                      'escalated
+                                    decision))
+                  (when trigger (cons :trigger trigger)))))))
 
 (defun agent-shell-antigravity--merge-auto-review (existing incoming)
   "Merge EXISTING and INCOMING parsed `autoReview' alists.
 
-Non-nil fields in INCOMING override EXISTING while preserving any
-earlier fields not present in INCOMING.
+INCOMING wins.  A trigger in EXISTING survives only when INCOMING has
+the same decision and no trigger of its own.
 
   (agent-shell-antigravity--merge-auto-review
-   \\='((:decision . escalated) (:trigger . \"network\"))
-   \\='((:decision . auto-approved)))
-  ;; => ((:decision . auto-approved) (:trigger . \"network\"))"
+   \\='((:decision . escalated) (:trigger . \"default_fallback\"))
+   \\='((:decision . escalated)))
+  ;; => ((:decision . escalated) (:trigger . \"default_fallback\"))"
   (cond ((not existing) incoming)
         ((not incoming) existing)
-        (t
-         (delq nil
-               (mapcar (lambda (key)
-                         (when-let* ((val (or (map-elt incoming key)
-                                              (map-elt existing key))))
-                           (cons key val)))
-                       '(:decision :trigger :reason))))))
+        ((and (equal (map-elt existing :decision) (map-elt incoming :decision))
+              (not (map-elt incoming :trigger))
+              (map-elt existing :trigger))
+         (append incoming (list (cons :trigger (map-elt existing :trigger)))))
+        (t incoming)))
 
-(defun agent-shell-antigravity--extract-auto-review (metas &optional default-decision)
-  "Extract and merge `autoReview' metadata across METAS.
+(defun agent-shell-antigravity--extract-auto-review (metas)
+  "Parse and merge `autoReview' metadata across METAS.
 
 METAS is a list of `_meta' alists ordered from lowest to highest
-precedence.  DEFAULT-DECISION is passed to
-`agent-shell-antigravity--parse-auto-review'.
-
-  (agent-shell-antigravity--extract-auto-review
-   (list \\='((antigravity (autoReview (trigger . \"shell\"))))
-         \\='((antigravity (autoReview (reason . \"Needs check\")))))
-   \\='escalated)
-  ;; => ((:decision . escalated) (:trigger . \"shell\") (:reason . \"Needs check\"))"
+precedence; nil entries are skipped."
   (seq-reduce (lambda (acc meta)
-                (if-let* ((raw (agent-shell-antigravity--meta-auto-review meta))
-                          (parsed (agent-shell-antigravity--parse-auto-review
-                                   raw default-decision)))
-                    (agent-shell-antigravity--merge-auto-review acc parsed)
-                  acc))
+                (agent-shell-antigravity--merge-auto-review
+                 acc (agent-shell-antigravity--parse-auto-review meta)))
               metas
               nil))
 
 (defun agent-shell-antigravity--format-auto-review-badge (auto-review)
   "Format AUTO-REVIEW as a propertized badge for tool-call labels.
 
-Returns nil when AUTO-REVIEW has no recognized decision.
-
   (substring-no-properties
    (agent-shell-antigravity--format-auto-review-badge
-    \\='((:decision . escalated) (:trigger . \"shell-command\"))))
-  ;; => \"[escalated: shell-command]\""
+    \\='((:decision . escalated) (:trigger . \"default_fallback\"))))
+  ;; => \"[escalated: default_fallback]\""
   (pcase (map-elt auto-review :decision)
-    ('auto-approved
-     (propertize "[auto-approved]" 'font-lock-face 'agent-shell-secondary))
+    ('nil nil)
     ('escalated
      (propertize (if-let* ((trigger (map-elt auto-review :trigger)))
                      (format "[escalated: %s]" trigger)
                    "[escalated]")
-                 'font-lock-face 'agent-shell-warning))))
+                 'font-lock-face 'agent-shell-warning))
+    ((and (pred stringp) decision)
+     (propertize (format "[%s]" decision)
+                 'font-lock-face 'agent-shell-secondary))))
 
 (defun agent-shell-antigravity--format-auto-review-reason (auto-review)
-  "Format AUTO-REVIEW as a reason string for permission dialogs.
+  "Format AUTO-REVIEW as a line for permission dialogs.
 
-Returns nil when AUTO-REVIEW carries neither a trigger nor a reason.
+Returns nil unless auto-review escalated the request.
 
   (agent-shell-antigravity--format-auto-review-reason
-   \\='((:trigger . \"shell\") (:reason . \"Deletes files\")))
-  ;; => \"Auto-review (shell): Deletes files\""
-  (let ((trigger (map-elt auto-review :trigger))
-        (reason (map-elt auto-review :reason)))
-    (cond
-     ((and trigger reason)
-      (format "Auto-review (%s): %s" trigger reason))
-     (reason
-      (format "Auto-review: %s" reason))
-     (trigger
-      (format "Auto-review: %s" trigger)))))
+   \\='((:decision . escalated) (:trigger . \"default_fallback\")))
+  ;; => \"Auto-review escalated: default_fallback\""
+  (when (eq (map-elt auto-review :decision) 'escalated)
+    (if-let* ((trigger (map-elt auto-review :trigger)))
+        (format "Auto-review escalated: %s" trigger)
+      "Auto-review escalated")))
 
 (provide 'agent-shell-antigravity)
 

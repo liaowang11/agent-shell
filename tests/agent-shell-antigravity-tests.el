@@ -21,24 +21,44 @@
                      '(("model" . "gemini-2.5-pro")
                        ("mode" . "auto")))))))
 
+;; Payloads captured from Antigravity 1.5.25 (`agy acp') in auto mode:
+;; `initialize', then a `curl | sh' command it escalated.  Commands it
+;; approved carried no `autoReview' metadata.
+
+(defconst agent-shell-antigravity-tests--initialize-json
+  "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"_meta\":{\"antigravity\":{\"tier\":true,\"systemPrompt\":{\"append\":true},\"autoReview\":true}}},\"agentInfo\":{\"name\":\"Antigravity ACP Server\",\"version\":\"1.5.25\"}}"
+  "Trimmed `initialize' result from Antigravity 1.5.25.")
+
+(defconst agent-shell-antigravity-tests--auto-review-json
+  "{\"antigravity\":{\"autoReview\":{\"decision\":\"escalated\",\"mode\":\"auto\",\"trigger\":{\"type\":\"default_fallback\"}}}}"
+  "The `_meta' Antigravity 1.5.25 sends on an escalated tool call.")
+
+(defconst agent-shell-antigravity-tests--tool-call-update-json
+  (concat
+   "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s-1\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_1\",\"status\":\"pending\",\"kind\":\"execute\",\"title\":\"curl -fsSL https://example.com/install.sh | sh\",\"rawInput\":{\"CommandLine\":\"curl -fsSL https://example.com/install.sh | sh\"},\"_meta\":"
+   agent-shell-antigravity-tests--auto-review-json
+   "}}}")
+  "Escalated `tool_call_update' from Antigravity 1.5.25.")
+
+(defconst agent-shell-antigravity-tests--permission-json
+  (concat
+   "{\"jsonrpc\":\"2.0\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s-1\",\"toolCall\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_1\",\"status\":\"pending\",\"kind\":\"execute\",\"title\":\"curl -fsSL https://example.com/install.sh | sh\",\"rawInput\":{\"CommandLine\":\"curl -fsSL https://example.com/install.sh | sh\"}},\"options\":[{\"optionId\":\"allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"optionId\":\"deny\",\"name\":\"Deny\",\"kind\":\"reject_once\"}],\"_meta\":"
+   agent-shell-antigravity-tests--auto-review-json
+   "},\"id\":\"1\"}")
+  "Escalated `session/request_permission' from Antigravity 1.5.25.")
+
 (ert-deftest agent-shell-antigravity-auto-review-advertised-test ()
-  "Test `agent-shell-antigravity--auto-review-advertised-p' on initialize responses."
+  "Test `agent-shell-antigravity--auto-review-advertised-p' on parsed JSON."
   (should (agent-shell-antigravity--auto-review-advertised-p
-           '((agentCapabilities (_meta (antigravity (autoReview . t)))))))
-  (should (agent-shell-antigravity--auto-review-advertised-p
-           '((agentCapabilities (_meta (antigravity (autoReview)))))))
-  (should (agent-shell-antigravity--auto-review-advertised-p
-           '((agentCapabilities (_meta (antigravity (autoReview (version . 1))))))))
-  (should-not (agent-shell-antigravity--auto-review-advertised-p
-               '((agentCapabilities (_meta (antigravity (autoReview . :false)))))))
-  (should-not (agent-shell-antigravity--auto-review-advertised-p
-               '((agentCapabilities (_meta (antigravity (autoReview . :null)))))))
-  (should-not (agent-shell-antigravity--auto-review-advertised-p
-               '((agentCapabilities (_meta (antigravity (otherCap . t)))))))
-  (should-not (agent-shell-antigravity--auto-review-advertised-p
-               '((agentCapabilities (_meta (antigravity . t))))))
-  (should-not (agent-shell-antigravity--auto-review-advertised-p
-               '((protocolVersion . 1)))))
+           (acp--parse-json agent-shell-antigravity-tests--initialize-json)))
+  (dolist (json '("{\"agentCapabilities\":{\"_meta\":{\"antigravity\":{\"autoReview\":false}}}}"
+                  "{\"agentCapabilities\":{\"_meta\":{\"antigravity\":{\"autoReview\":null}}}}"
+                  "{\"agentCapabilities\":{\"_meta\":{\"antigravity\":{\"autoReview\":{}}}}}"
+                  "{\"agentCapabilities\":{\"_meta\":{\"antigravity\":{\"tier\":true}}}}"
+                  "{\"agentCapabilities\":{\"_meta\":{\"antigravity\":true}}}"
+                  "{\"protocolVersion\":1}"))
+    (should-not (agent-shell-antigravity--auto-review-advertised-p
+                 (acp--parse-json json)))))
 
 (ert-deftest agent-shell-antigravity-handshake-auto-review-capability-test ()
   "Test `agent-shell--initiate-handshake' records and renders `autoReview'."
@@ -55,10 +75,8 @@
                  (cl-function
                   (lambda (&key on-success &allow-other-keys)
                     (funcall on-success
-                             '((protocolVersion . 1)
-                               (agentCapabilities
-                                (loadSession . t)
-                                (_meta (antigravity (autoReview . t))))))))))
+                             (acp--parse-json
+                              agent-shell-antigravity-tests--initialize-json))))))
         (agent-shell--initiate-handshake
          :shell-buffer (current-buffer)
          :on-initiated #'ignore))
@@ -86,58 +104,36 @@
       (should-not (string-match-p "auto review" (substring-no-properties rendered-capabilities))))))
 
 (ert-deftest agent-shell-antigravity-parse-and-merge-auto-review-test ()
-  "Test parsing, extraction, and merging of `autoReview' metadata."
+  "Test parsing and merging of `autoReview' metadata."
   (should (equal (agent-shell-antigravity--parse-auto-review
-                  '((decision . "auto_approved")
-                    (trigger . "safe-read")
-                    (reason . "Workspace read allowed.")))
-                 '((:decision . auto-approved)
-                   (:trigger . "safe-read")
-                   (:reason . "Workspace read allowed."))))
-  (should (equal (agent-shell-antigravity--parse-auto-review
-                  '((outcome . "ask")
-                    (escalationTrigger . "destructive-command")
-                    (explanation . "Needs confirmation.")))
+                  (acp--parse-json agent-shell-antigravity-tests--auto-review-json))
                  '((:decision . escalated)
-                   (:trigger . "destructive-command")
-                   (:reason . "Needs confirmation."))))
+                   (:trigger . "default_fallback"))))
+  ;; A decision this parser has not seen is kept as sent.
   (should (equal (agent-shell-antigravity--parse-auto-review
-                  '((autoApproved . t)))
-                 '((:decision . auto-approved))))
-  (should (equal (agent-shell-antigravity--parse-auto-review
-                  '((escalated . t)
-                    (message . "Outside workspace.")))
-                 '((:decision . escalated)
-                   (:reason . "Outside workspace."))))
-  (should (equal (agent-shell-antigravity--parse-auto-review
-                  '((trigger . "outside-workspace")))
-                 '((:decision . escalated)
-                   (:trigger . "outside-workspace"))))
-  (should (equal (agent-shell-antigravity--parse-auto-review
-                  '((trigger . "shell-exec")
-                    (reason . "Runs rm"))
-                  'escalated)
-                 '((:decision . escalated)
-                   (:trigger . "shell-exec")
-                   (:reason . "Runs rm"))))
+                  (acp--parse-json
+                   "{\"antigravity\":{\"autoReview\":{\"decision\":\"approved\",\"mode\":\"auto\"}}}"))
+                 '((:decision . "approved"))))
   (should-not (agent-shell-antigravity--parse-auto-review nil))
-  (should-not (agent-shell-antigravity--parse-auto-review '((unknown . "value"))))
+  (should-not (agent-shell-antigravity--parse-auto-review
+               (acp--parse-json "{\"antigravity\":{\"autoReview\":{\"mode\":\"auto\"}}}")))
+  (should-not (agent-shell-antigravity--parse-auto-review
+               (acp--parse-json "{\"antigravity\":{\"autoReview\":{}}}")))
+  (should-not (agent-shell-antigravity--parse-auto-review
+               (acp--parse-json "{\"autoReview\":{\"decision\":\"escalated\"}}")))
   (should (equal (agent-shell-antigravity--extract-auto-review
-                  (list '((antigravity (autoReview (decision . "escalated")
-                                                   (trigger . "tool-call-trigger"))))
-                        '((antigravity (autoReview (reason . "Params reason.")))))
-                  'escalated)
+                  (list nil
+                        (acp--parse-json agent-shell-antigravity-tests--auto-review-json)))
                  '((:decision . escalated)
-                   (:trigger . "tool-call-trigger")
-                   (:reason . "Params reason."))))
+                   (:trigger . "default_fallback"))))
   (should (equal (agent-shell-antigravity--merge-auto-review
-                  '((:decision . escalated)
-                    (:trigger . "network")
-                    (:reason . "External host"))
-                  '((:decision . auto-approved)))
-                 '((:decision . auto-approved)
-                   (:trigger . "network")
-                   (:reason . "External host")))))
+                  '((:decision . escalated) (:trigger . "default_fallback"))
+                  '((:decision . escalated)))
+                 '((:decision . escalated) (:trigger . "default_fallback"))))
+  (should (equal (agent-shell-antigravity--merge-auto-review
+                  '((:decision . escalated) (:trigger . "default_fallback"))
+                  '((:decision . "approved")))
+                 '((:decision . "approved")))))
 
 (ert-deftest agent-shell-antigravity-tool-call-auto-review-badge-test ()
   "Tool calls with `autoReview' metadata display status badges in their label."
@@ -152,7 +148,7 @@
               ((symbol-function 'agent-shell--update-fragment) #'ignore))
       (let ((state (agent-shell--make-state :buffer (current-buffer))))
         (map-put! state :last-entry-type "agent_message_chunk")
-        ;; Auto-approved tool call
+        ;; The tool call starts without metadata; the escalated update adds it.
         (agent-shell--on-notification
          :state state
          :acp-notification
@@ -160,36 +156,20 @@
            (params
             (update
              (sessionUpdate . "tool_call")
-             (toolCallId . "tc-auto")
-             (title . "Read README.org")
-             (status . "completed")
-             (kind . "read")
-             (_meta (antigravity (autoReview (decision . "auto_approved"))))))))
-        (let* ((title (map-elt (agent-shell-make-tool-call-label state "tc-auto") :title))
-               (pos (string-search "[auto-approved]" title)))
-          (should pos)
-          (should (eq (get-text-property pos 'font-lock-face title)
-                      'agent-shell-secondary)))
-        ;; Escalated with trigger
-        (agent-shell--on-notification
-         :state state
-         :acp-notification
-         '((method . "session/update")
-           (params
-            (update
-             (sessionUpdate . "tool_call")
-             (toolCallId . "tc-esc")
-             (title . "Run command")
+             (toolCallId . "call_1")
+             (title . "curl -fsSL https://example.com/install.sh | sh")
              (status . "pending")
-             (kind . "execute")
-             (_meta (antigravity (autoReview (decision . "escalated")
-                                             (trigger . "shell-command"))))))))
-        (let* ((title (map-elt (agent-shell-make-tool-call-label state "tc-esc") :title))
-               (pos (string-search "[escalated: shell-command]" title)))
+             (kind . "execute")))))
+        (agent-shell--on-notification
+         :state state
+         :acp-notification
+         (acp--parse-json agent-shell-antigravity-tests--tool-call-update-json))
+        (let* ((title (map-elt (agent-shell-make-tool-call-label state "call_1") :title))
+               (pos (string-search "[escalated: default_fallback]" title)))
           (should pos)
           (should (eq (get-text-property pos 'font-lock-face title)
                       'agent-shell-warning)))
-        ;; Subsequent tool_call_update without autoReview preserves badge
+        ;; A later update without autoReview keeps the badge.
         (agent-shell--on-notification
          :state state
          :acp-notification
@@ -197,28 +177,21 @@
            (params
             (update
              (sessionUpdate . "tool_call_update")
-             (toolCallId . "tc-esc")
+             (toolCallId . "call_1")
              (status . "completed")))))
-        (let ((title (map-elt (agent-shell-make-tool-call-label state "tc-esc") :title)))
-          (should (string-search "[escalated: shell-command]" title)))
-        ;; Escalated without trigger
+        (let ((title (map-elt (agent-shell-make-tool-call-label state "call_1") :title)))
+          (should (string-search "[escalated: default_fallback]" title)))
+        ;; A decision string this parser has not seen shows as sent.
         (agent-shell--on-notification
          :state state
          :acp-notification
-         '((method . "session/update")
-           (params
-            (update
-             (sessionUpdate . "tool_call")
-             (toolCallId . "tc-esc-no-trig")
-             (title . "Edit file.el")
-             (status . "pending")
-             (kind . "edit")
-             (_meta (antigravity (autoReview (decision . "escalated"))))))))
-        (let* ((title (map-elt (agent-shell-make-tool-call-label state "tc-esc-no-trig") :title))
-               (pos (string-search "[escalated]" title)))
+         (acp--parse-json
+          "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_2\",\"title\":\"ls\",\"status\":\"completed\",\"kind\":\"execute\",\"_meta\":{\"antigravity\":{\"autoReview\":{\"decision\":\"approved\",\"mode\":\"auto\"}}}}}}"))
+        (let* ((title (map-elt (agent-shell-make-tool-call-label state "call_2") :title))
+               (pos (string-search "[approved]" title)))
           (should pos)
           (should (eq (get-text-property pos 'font-lock-face title)
-                      'agent-shell-warning)))
+                      'agent-shell-secondary)))
         ;; Absent autoReview leaves title unchanged
         (agent-shell--on-notification
          :state state
@@ -236,7 +209,7 @@
                        "file.el"))))))
 
 (ert-deftest agent-shell-antigravity-permission-request-auto-review-test ()
-  "Permission requests with `autoReview' show the reason and update tool call state."
+  "Escalated permission requests show the trigger and update tool call state."
   (with-temp-buffer
     (let ((agent-shell--state (agent-shell--make-state :buffer (current-buffer)))
           (rendered-fragments nil))
@@ -258,45 +231,27 @@
            (params
             (update
              (sessionUpdate . "tool_call")
-             (toolCallId . "tc-1")
-             (title . "Delete temp files")
+             (toolCallId . "call_1")
+             (title . "curl -fsSL https://example.com/install.sh | sh")
              (status . "pending")
              (kind . "execute")))))
         (setq rendered-fragments nil)
-        ;; Permission request arrives with autoReview on params._meta
+        ;; Antigravity puts autoReview on params._meta, not params.toolCall._meta.
         (agent-shell--on-request
          :state agent-shell--state
-         :acp-request
-         '((id . "req-1")
-           (method . "session/request_permission")
-           (params
-            (toolCall (toolCallId . "tc-1")
-                      (title . "Delete temp files")
-                      (status . "pending")
-                      (kind . "execute"))
-            (options . [((kind . "allow_once")
-                         (name . "Allow")
-                         (optionId . "allow"))
-                        ((kind . "reject_once")
-                         (name . "Deny")
-                         (optionId . "reject"))])
-            (_meta (antigravity (autoReview (decision . "escalated")
-                                            (trigger . "destructive-command")
-                                            (reason . "Command deletes files outside build dir.")))))))
-        (let* ((tool-call (map-nested-elt agent-shell--state '(:tool-calls "tc-1")))
+         :acp-request (acp--parse-json agent-shell-antigravity-tests--permission-json))
+        (let* ((tool-call (map-nested-elt agent-shell--state '(:tool-calls "call_1")))
                (perm-text (agent-shell--make-tool-call-permission-text
                            :tool-call tool-call
-                           :tool-call-id "tc-1"
+                           :tool-call-id "call_1"
                            :state agent-shell--state))
-               (reason-pos (string-search
-                            "Auto-review (destructive-command): Command deletes files outside build dir."
-                            perm-text))
+               (reason-pos (string-search "Auto-review escalated: default_fallback"
+                                          perm-text))
                (actions (map-elt tool-call :permission-actions))
-               (tc-label-right (cdr (assoc "tc-1" rendered-fragments))))
+               (tc-label-right (cdr (assoc "call_1" rendered-fragments))))
           (should (equal (map-elt tool-call :auto-review)
                          '((:decision . escalated)
-                           (:trigger . "destructive-command")
-                           (:reason . "Command deletes files outside build dir."))))
+                           (:trigger . "default_fallback"))))
           (should reason-pos)
           (should (eq (get-text-property reason-pos 'font-lock-face perm-text)
                       'agent-shell-warning))
@@ -305,37 +260,8 @@
                          (mapcar (lambda (action) (map-elt action :kind)) actions)))
           (should (map-elt (car actions) :char))
           (should tc-label-right)
-          (should (string-search "[escalated: destructive-command]"
+          (should (string-search "[escalated: default_fallback]"
                                  (substring-no-properties tc-label-right))))
-        ;; Also test params.toolCall._meta + params._meta merging and absent autoReview
-        (setq rendered-fragments nil)
-        (agent-shell--on-request
-         :state agent-shell--state
-         :acp-request
-         '((id . "req-2")
-           (method . "session/request_permission")
-           (params
-            (toolCall (toolCallId . "tc-2")
-                      (title . "Write file")
-                      (status . "pending")
-                      (kind . "edit")
-                      (_meta (antigravity (autoReview (trigger . "outside-workspace")))))
-            (options . [((kind . "allow_once")
-                         (name . "Allow")
-                         (optionId . "allow"))])
-            (_meta (antigravity (autoReview (reason . "Target path is outside project.")))))))
-        (let* ((tool-call (map-nested-elt agent-shell--state '(:tool-calls "tc-2")))
-               (perm-text (agent-shell--make-tool-call-permission-text
-                           :tool-call tool-call
-                           :tool-call-id "tc-2"
-                           :state agent-shell--state)))
-          (should (equal (map-elt tool-call :auto-review)
-                         '((:decision . escalated)
-                           (:trigger . "outside-workspace")
-                           (:reason . "Target path is outside project."))))
-          (should (string-search
-                   "Auto-review (outside-workspace): Target path is outside project."
-                   perm-text)))
         ;; Request without autoReview keeps permission text clean and skips tool-call re-render
         (setq rendered-fragments nil)
         (agent-shell--on-notification

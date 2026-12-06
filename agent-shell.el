@@ -5707,8 +5707,7 @@ Claude Code asks that a stray keystroke not approve the request."
                 (old-tool-call (map-nested-elt state (list :tool-calls tool-call-id)))
                 (auto-review (agent-shell-antigravity--extract-auto-review
                               (list (map-nested-elt acp-request '(params toolCall _meta))
-                                    (map-nested-elt acp-request '(params _meta)))
-                              'escalated)))
+                                    (map-nested-elt acp-request '(params _meta))))))
            (agent-shell--save-tool-call
             state tool-call-id
             (append (list (cons :title (map-nested-elt acp-request '(params toolCall title)))
