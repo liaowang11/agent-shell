@@ -85,6 +85,26 @@
   "Face for a session's date."
   :group 'agent-shell-faces)
 
+(defface agent-shell-session-model
+  '((t :inherit font-lock-type-face))
+  "Face for a session's model in session selection."
+  :group 'agent-shell-faces)
+
+(defface agent-shell-session-state-running
+  '((t :inherit success))
+  "Face for a running session in session selection."
+  :group 'agent-shell-faces)
+
+(defface agent-shell-session-state-needs-input
+  '((t :inherit warning))
+  "Face for a session waiting on user input in session selection."
+  :group 'agent-shell-faces)
+
+(defface agent-shell-session-state-error
+  '((t :inherit error))
+  "Face for a session in an error state in session selection."
+  :group 'agent-shell-faces)
+
 
 ;;; Collapsible sections (magit-like sections)
 
@@ -157,6 +177,19 @@ Used for command, capability, config option, model and mode names."
 (defface agent-shell-prompt
   '((t :inherit comint-highlight-prompt))
   "Face for the shell prompt."
+  :group 'agent-shell-faces)
+
+(defface agent-shell-subagent-name
+  '((t :inherit font-lock-type-face))
+  "Face for a native subagent's name in transcript labels."
+  :group 'agent-shell-faces)
+
+(defface agent-shell-async-task-name
+  '((t :inherit font-lock-constant-face))
+  "Face for a background async task's name in transcript labels.
+Distinct from `agent-shell-subagent-name' so the two read apart in the
+transcript and the subagents list, independent of the \"subagent\" /
+\"background\" kind tag next to them."
   :group 'agent-shell-faces)
 
 (defface agent-shell-input

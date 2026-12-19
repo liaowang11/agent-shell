@@ -30,6 +30,7 @@
 (require 'shell-maker)
 (require 'acp)
 
+(declare-function agent-shell--air-client-capabilities-meta "agent-shell")
 (declare-function agent-shell--indent-string "agent-shell")
 (declare-function agent-shell-welcome-message "agent-shell")
 (declare-function agent-shell--make-acp-client "agent-shell")
@@ -191,11 +192,28 @@ Returns an agent configuration alist using `agent-shell-make-agent-config'."
    ;; streams signature-only thinking blocks with no visible text.  Request
    ;; "summarized" so thinking is shown.  This is orthogonal to the effort /
    ;; thought level, which the agent advertises as a config option.
+   ;; claude-agent-acp gates background tasks and the session index on
+   ;; the client naming them here (see async-tasks.ts, session-index/).
+   :initialize-meta (agent-shell--air-client-capabilities-meta)
+   ;; The subagents RFD: `subagent_update' on the parent and
+   ;; `session_message' to each child.  `session.compaction' asks for
+   ;; `compaction_update' instead of the synthetic "Compact conversation"
+   ;; tool call; without it a restored session replays the compaction
+   ;; summary as its first user prompt.
+   :client-capabilities '((subagents . ())
+                          (session . ((compaction . ()))))
    :session-meta '((claudeCode
                     . ((options
                         . ((thinking
                             . ((type . "adaptive")
-                               (display . "summarized"))))))))
+                               (display . "summarized")))))
+                       ;; Forward the CLI's git change and run state
+                       ;; messages as `_claude/sdkMessage' (see
+                       ;; `vcs-state-changed' and `state-changed' in
+                       ;; `agent-shell-subscribe-to').
+                       (emitRawSDKMessages
+                        . [((type . "system") (subtype . "vcs_state_changed"))
+                           ((type . "system") (subtype . "session_state_changed"))]))))
    :notification-handler #'agent-shell-anthropic--notification-handler
    :install-instructions "See https://github.com/agentclientprotocol/claude-agent-acp for installation."
    :update-command (lambda ()
