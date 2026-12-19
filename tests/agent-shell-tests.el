@@ -2894,6 +2894,149 @@ so answering yes would do nothing.  Show the queue's commands instead."
       (should-not processed)
       (should (eq displayed t)))))
 
+(ert-deftest agent-shell--send-command-failure-clears-turn-requests-test ()
+  "Test a failed turn drops the requests it left unanswered.
+
+A `session/prompt' that fails, from an error response or from the agent
+process dying, ends the turn as surely as a response does.  A permission
+request or form left over from it would otherwise read as pending on
+every later turn, and its dialog would still answer a request nobody is
+waiting on.  A native subagent's tool calls are kept, as the success
+path keeps them, since a subagent outlives the turn that spawned it."
+  (let* ((captured-on-failure nil)
+         (deleted-blocks nil)
+         (killed-diffs nil)
+         (sent-responses nil)
+         (idle-timer (run-at-time 1000 nil #'ignore))
+         (agent-shell--state
+          (list (cons :buffer (current-buffer))
+                (cons :event-subscriptions nil)
+                (cons :client 'test-client)
+                (cons :session (list (cons :id "test-session") (cons :title nil)))
+                (cons :last-entry-type nil)
+                (cons :native-subagents
+                      (list (cons "child" (list (cons :name "Researcher")
+                                                (cons :parent :root)))))
+                (cons :tool-calls
+                      (list (cons "root-call"
+                                  (list (cons :title "Edit file")
+                                        (cons :status "in_progress")
+                                        (cons :diff-buffer 'root-diff)
+                                        (cons :permission-request-id 7)))
+                            (cons "child-call"
+                                  (list (cons :title "Read file")
+                                        (cons :group-id "subagent-child")
+                                        (cons :subagent-session-id "child")
+                                        (cons :diff-buffer 'child-diff)
+                                        (cons :permission-request-id 8)))
+                            (cons "done-call"
+                                  (list (cons :title "List files")))))
+                (cons :elicitations
+                      (list (cons 9 (list (cons :id 9)
+                                          (cons :status 'pending)))))
+                (cons :active-requests
+                      (list (list (cons :method "elicitation/create")
+                                  (cons :id 9))))
+                (cons :usage (list (cons :total-tokens 0)))
+                (cons :idle-timer nil)))
+         (agent-shell-show-busy-indicator nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell--state)
+                   (lambda () agent-shell--state))
+                  ((symbol-function 'agent-shell--send-request)
+                   (lambda (&rest args)
+                     (setq captured-on-failure (plist-get args :on-failure))))
+                  ((symbol-function 'agent-shell-viewport--buffer)
+                   (lambda (&rest _) nil))
+                  ((symbol-function 'agent-shell--finish-output)
+                   (lambda (&rest _)))
+                  ((symbol-function 'agent-shell--update-fragment)
+                   (lambda (&rest _)))
+                  ((symbol-function 'agent-shell--delete-fragment)
+                   (lambda (&rest args)
+                     (push (plist-get args :block-id) deleted-blocks)))
+                  ((symbol-function 'agent-shell--prompt-queue-display)
+                   (lambda (&rest _)))
+                  ((symbol-function 'shell-maker-busy)
+                   (lambda () t))
+                  ((symbol-function 'agent-shell-diff-kill-buffer)
+                   (lambda (buffer) (push buffer killed-diffs)))
+                  ;; The agent may be gone, so nothing is answered.
+                  ((symbol-function 'acp-send-response)
+                   (lambda (&rest args) (push args sent-responses))))
+          (agent-shell--send-command
+           :prompt "Hello"
+           :shell-buffer (current-buffer))
+          ;; Sending cancels the idle timer, so arm it again as a
+          ;; permission request mid-turn would.
+          (map-put! agent-shell--state :idle-timer idle-timer)
+          (should captured-on-failure)
+          (funcall captured-on-failure
+                   '((code . -32603)
+                     (message . "Agent process ended before completing request"))
+                   nil)
+          (should-not (agent-shell--permission-pending-p :tool-call-id "root-call"))
+          (should (equal (map-nested-elt agent-shell--state '(:tool-calls "root-call" :title))
+                         "Edit file"))
+          (should-not (map-elt (map-elt agent-shell--state :tool-calls) "done-call"))
+          (should (member "permission-root-call" deleted-blocks))
+          (should (equal killed-diffs '(root-diff)))
+          ;; The subagent's request is kept, dialog and all.
+          (should (agent-shell--permission-pending-p :tool-call-id "child-call"))
+          (should-not (member "permission-child-call" deleted-blocks))
+          (should-not (agent-shell-elicitation--pending-p))
+          (should-not (map-elt agent-shell--state :elicitations))
+          (should-not (map-elt agent-shell--state :active-requests))
+          (should-not (map-elt agent-shell--state :idle-timer))
+          (should-not (memq idle-timer timer-list))
+          (should-not sent-responses))
+      (cancel-timer idle-timer))))
+
+(ert-deftest agent-shell--forget-failed-turn-settles-pending-forms-test ()
+  "Test a failed turn leaves its pending form on screen as cancelled.
+
+A form still offering Submit and Decline after its state is gone would
+answer every key with \"no longer awaiting an answer\".  Nothing is
+sent to the agent, which may no longer be running."
+  (let* ((agent-shell-elicitation--experimental-feature-enabled t)
+         (bodies nil)
+         (sent nil)
+         (state (list (cons :buffer (current-buffer))
+                      (cons :client 'test-client)
+                      (cons :tool-calls nil)
+                      (cons :elicitations nil)
+                      (cons :active-requests nil)
+                      (cons :event-subscriptions nil)
+                      (cons :idle-timer nil)
+                      (cons :last-entry-type nil))))
+    (cl-letf (((symbol-function 'agent-shell--state) (lambda () state))
+              ((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest args) (push (plist-get args :body) bodies)))
+              ((symbol-function 'agent-shell-viewport--buffer)
+               (lambda (&rest _) nil))
+              ((symbol-function 'agent-shell--append-transcript)
+               (lambda (&rest _)))
+              ((symbol-function 'acp-send-response)
+               (lambda (&rest args) (push args sent))))
+      (agent-shell--on-request
+       :state state
+       :acp-request '((id . 9)
+                      (method . "elicitation/create")
+                      (params . ((mode . "form")
+                                 (sessionId . "session-1")
+                                 (message . "Pick one")
+                                 (requestedSchema
+                                  . ((type . "object")
+                                     (properties
+                                      (note (type . "string")
+                                            (title . "Note")))))))))
+      (should (string-match-p "Submit (y)" (car bodies)))
+      (agent-shell--forget-failed-turn state)
+      (should (string-match-p "Cancelled" (car bodies)))
+      (should-not (string-match-p "Submit (y)" (car bodies)))
+      (should-not (agent-shell-elicitation--pending-p))
+      (should-not sent))))
+
 (ert-deftest agent-shell--send-command-emits-input-submitted-with-prompt-test ()
   "Test `input-submitted' carries the expanded prompt text."
   (let ((received-events nil)
@@ -15845,6 +15988,126 @@ Deny as the leftmost (and thus default) button."
                             ((kind . "allow_always")
                              (name . "Always Allow")
                              (optionId . "allow-always"))))))))
+
+(ert-deftest agent-shell--make-permission-actions-decline-first ()
+  "Offer rejecting first when the agent asks to default to no.
+The first button is where point lands, so a stray RET must not approve."
+  (should (equal '("reject_once" "allow_once" "allow_always")
+                 (mapcar (lambda (action) (map-elt action :kind))
+                         (agent-shell--make-permission-actions
+                          '(((kind . "allow_once")
+                             (name . "Allow Once")
+                             (optionId . "allow"))
+                            ((kind . "allow_always")
+                             (name . "Always Allow")
+                             (optionId . "allow-always"))
+                            ((kind . "reject_once")
+                             (name . "Deny")
+                             (optionId . "reject")))
+                          t)))))
+
+(ert-deftest agent-shell--permission-default-to-no-has-no-approve-keys-test ()
+  "A `defaultToNo' dialog has no one-key approve; deny keeps its key.
+Approving takes RET or a click on an allow button."
+  (let* ((acp-options '(((kind . "allow_once")
+                         (name . "Allow")
+                         (optionId . "allow"))
+                        ((kind . "allow_always")
+                         (name . "Always Allow")
+                         (optionId . "allow-always"))
+                        ((kind . "reject_once")
+                         (name . "Deny")
+                         (optionId . "reject"))))
+         (actions (agent-shell--make-permission-actions acp-options t))
+         (deny (seq-find (lambda (action)
+                           (equal (map-elt action :kind) "reject_once"))
+                         actions))
+         (text (agent-shell--make-tool-call-permission-text
+                :tool-call (list (cons :title "Delete artifact")
+                                 (cons :permission-default-to-no t)
+                                 (cons :permission-actions actions))
+                :tool-call-id "tc-1"
+                :state (list (cons :buffer (current-buffer)))))
+         (keymaps (delq nil (mapcar (lambda (pos) (get-text-property pos 'keymap text))
+                                    (number-sequence 0 (1- (length text)))))))
+    (should keymaps)
+    (dolist (action actions)
+      (when (string-prefix-p "allow_" (map-elt action :kind))
+        (should-not (map-elt action :char))
+        (should (equal (map-elt action :option) (map-elt action :label)))))
+    (should (map-elt deny :char))
+    (dolist (map keymaps)
+      (should-not (lookup-key map "y"))
+      (should-not (lookup-key map "!")))
+    (should (seq-some (lambda (map)
+                        (functionp (lookup-key map (kbd (map-elt deny :char)))))
+                      keymaps))
+    ;; Without the flag the approve keys stay.
+    (should (equal "y" (map-elt (car (agent-shell--make-permission-actions acp-options))
+                                :char)))))
+
+(ert-deftest agent-shell--on-request-permission-default-to-no-test ()
+  "An AIR `defaultToNo' permission request offers rejecting first.
+It also keeps the request's reason for the dialog to show."
+  (let ((agent-shell--state (list (cons :buffer (current-buffer))
+                                  (cons :event-subscriptions nil)
+                                  (cons :tool-calls nil)
+                                  (cons :last-entry-type nil)
+                                  (cons :idle-timer nil))))
+    (cl-letf (((symbol-function 'agent-shell--state)
+               (lambda () agent-shell--state))
+              ((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest _))))
+      (agent-shell--on-request
+       :state agent-shell--state
+       :acp-request `((id . "req-1")
+                      (method . "session/request_permission")
+                      (params . ((toolCall . ((toolCallId . "tc-1")
+                                              (title . "Delete artifact")
+                                              (status . "pending")
+                                              (kind . "other")))
+                                 (options . [((kind . "reject_once")
+                                              (name . "Deny")
+                                              (optionId . "reject"))
+                                             ((kind . "allow_once")
+                                              (name . "Allow")
+                                              (optionId . "allow"))])
+                                 (_meta . ((jetbrains
+                                            . ((air
+                                                . ((version . 1)
+                                                   (permission
+                                                    . ((version . 1)
+                                                       (title . "Delete artifact")
+                                                       (description . "Reason: This cannot be undone.")
+                                                       (defaultToNo . t)))))))))))))
+      (let ((tool-call (map-nested-elt agent-shell--state '(:tool-calls "tc-1"))))
+        (should (equal '("reject_once" "allow_once")
+                       (mapcar (lambda (action) (map-elt action :kind))
+                               (map-elt tool-call :permission-actions))))
+        (should (map-elt tool-call :permission-default-to-no))
+        (should (equal "Reason: This cannot be undone."
+                       (map-elt tool-call :permission-description)))))))
+
+(ert-deftest agent-shell--make-tool-call-permission-text-shows-default-to-no-reason-test ()
+  "Show the reason of a `defaultToNo' request, and only of such a request."
+  (let ((state (list (cons :buffer (current-buffer))))
+        (tool-call (list (cons :title "Delete artifact")
+                         (cons :permission-description "Reason: This cannot be undone.")
+                         (cons :permission-actions
+                               (agent-shell--make-permission-actions
+                                '(((kind . "reject_once")
+                                   (name . "Deny")
+                                   (optionId . "reject")))
+                                t)))))
+    (should-not (string-match-p
+                 "This cannot be undone"
+                 (agent-shell--make-tool-call-permission-text
+                  :tool-call tool-call :tool-call-id "tc-1" :state state)))
+    (should (string-match-p
+             "Reason: This cannot be undone\\."
+             (agent-shell--make-tool-call-permission-text
+              :tool-call (cons (cons :permission-default-to-no t) tool-call)
+              :tool-call-id "tc-1" :state state)))))
 
 (ert-deftest agent-shell--make-permission-actions-keeps-same-kind-order ()
   "Keep the agent's order among options sharing a kind.
