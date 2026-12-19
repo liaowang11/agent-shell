@@ -9590,6 +9590,10 @@ MESSAGE-ID and RENDER-BODY-IMAGES as in `agent-shell--update-fragment'."
                 (padding-end (map-nested-elt range '(:padding :end)))
                 (block-start (map-nested-elt range '(:block :start)))
                 (block-end (map-nested-elt range '(:block :end))))
+      ;; `agent-shell-ui-update-fragment' already kept a scrolled-back
+      ;; reader on their text; restore that start, not the stale one.
+      ;; A marker, so the markdown rendering below can't leave it stale.
+      (agent-shell--track-window-start window-positions)
       ;; Rendered output carries `read-only t' from
       ;; `agent-shell-ui--insert-fragment', so stamping a property over
       ;; it needs `inhibit-read-only' as the render calls below do.
@@ -9631,7 +9635,8 @@ MESSAGE-ID and RENDER-BODY-IMAGES as in `agent-shell--update-fragment'."
     ;; for a reader scrolled back.  While following, output growing
     ;; above it legitimately moves it, and restoring would make the
     ;; window jump.
-    (agent-shell--restore-window-positions window-positions)))
+    (agent-shell--restore-window-positions window-positions)
+    (agent-shell--release-window-starts window-positions)))
 
 (defun agent-shell--arm-stream-render-timer (state)
   "Schedule STATE's pending batch without postponing an existing timer.
@@ -9754,6 +9759,52 @@ chunks never merge with the root's (see
       (agent-shell--flush-stream-render state)
       (map-put! state :stream-render-pending chunk)
       (agent-shell--arm-stream-render-timer state)))))
+
+;; Upstream's `hold' restores the start as a number, which goes stale when
+;; text above it changes length.
+(defun agent-shell--track-window-start (window-positions)
+  "Make WINDOW-POSITIONS restore the current start of the buffer's window.
+
+`agent-shell-ui-update-fragment' already kept a reader in that window on
+their text, so that start is the one to restore, not the one it had
+before the update.  Saves it as a marker, so markdown rendered after
+this can't leave it stale.  Release it with
+`agent-shell--release-window-starts'."
+  (when-let* ((window (get-buffer-window (current-buffer)))
+              (position (seq-find (lambda (position)
+                                    (eq (map-elt position :window) window))
+                                  window-positions)))
+    (setf (alist-get :start position) (copy-marker (window-start window)))))
+
+(defun agent-shell--release-window-starts (window-positions)
+  "Release the markers `agent-shell--track-window-start' left in WINDOW-POSITIONS."
+  (dolist (position window-positions)
+    (when (markerp (map-elt position :start))
+      (set-marker (map-elt position :start) nil))))
+
+(defun agent-shell--restored-position (saved tracker block)
+  "Return where a position saved around a fragment update now is.
+
+SAVED is the position as `agent-shell--position-for-restore' kept it,
+TRACKER a marker made at the same position, and BLOCK the updated
+block's (START . END) markers, or nil when nothing was updated.
+
+SAVED comes back when it is a marker, as it is in typed input, where
+it already follows text rendered above it.  A number comes back for a
+position inside the block too: re-rendering deletes and reinserts the
+block's text, which collapses TRACKER to the block's start.  A position
+outside the block comes back as TRACKER, which followed any change in
+the block's length; the number did not.
+
+For example, with point 40 characters below a block that grew by 500,
+SAVED is still the old position while TRACKER is 500 further on, on the
+text point was on."
+  (if (and block
+           (not (markerp saved))
+           (or (< tracker (car block))
+               (>= tracker (cdr block))))
+      (marker-position tracker)
+    saved))
 
 (cl-defun agent-shell--update-fragment (&key state namespace-id block-id label-left label-right
                                              body append create-new navigation expanded
@@ -9885,6 +9936,13 @@ can recover the ACP `messageId' a rendered message came from (used by
                             (agent-shell--position-for-restore
                              :position (mark t)
                              :prompt-start late-prompt-start)))
+           ;; A number goes stale when text changes above it, as when a
+           ;; late update rewrites the bootstrapping block at the top of the
+           ;; shell.  Markers too, so a position outside the updated block
+           ;; follows such edits (see `agent-shell--restored-position').
+           (point-tracker (copy-marker (point)))
+           (mark-tracker (and (mark t) (copy-marker (mark t))))
+           (updated-block nil)
            (saved-mark-active mark-active))
       (agent-shell--with-buffer-narrowed-to late-prompt-start
         (shell-maker-with-auto-scroll-edit
@@ -9907,6 +9965,14 @@ can recover the ACP `messageId' a rendered message came from (used by
                    (padding-end (map-nested-elt range '(:padding :end)))
                    (block-start (map-nested-elt range '(:block :start)))
                    (block-end (map-nested-elt range '(:block :end))))
+         ;; Markers, so markdown rendered into the block below keeps them
+         ;; on its edges.
+         (setq updated-block (cons (copy-marker (or padding-start block-start))
+                                   (copy-marker (max block-end (or padding-end block-end)) t)))
+         ;; `agent-shell-ui-update-fragment' already kept a scrolled-back
+         ;; reader on their text; restore that start, not the stale one.
+         ;; A marker, so the markdown rendering below can't leave it stale.
+         (agent-shell--track-window-start window-positions)
          ;; Markdown can change section lengths after `range' is
          ;; returned.  Track the positions used after rendering.
          (let ((tracked-ranges
@@ -9983,17 +10049,27 @@ can recover the ACP `messageId' a rendered message came from (used by
       (when (and late-prompt-start auto-scroll)
         (goto-char (point-max)))
       (unless auto-scroll
-        (goto-char saved-point)
+        (goto-char (agent-shell--restored-position
+                    saved-point point-tracker updated-block))
         (when saved-mark
-          (set-marker (mark-marker) saved-mark))
+          (set-marker (mark-marker)
+                      (agent-shell--restored-position
+                       saved-mark mark-tracker updated-block)))
         (setq mark-active saved-mark-active))
       ;; Same as the viewport above: restore for a reader scrolled
       ;; back, never while following (see #964).
       (agent-shell--restore-window-positions window-positions)
+      (agent-shell--release-window-starts window-positions)
       (when (markerp saved-point)
         (set-marker saved-point nil))
       (when (markerp saved-mark)
-        (set-marker saved-mark nil)))
+        (set-marker saved-mark nil))
+      (set-marker point-tracker nil)
+      (when mark-tracker
+        (set-marker mark-tracker nil))
+      (when updated-block
+        (set-marker (car updated-block) nil)
+        (set-marker (cdr updated-block) nil)))
     ;; Rendering above the prompt pushed any unsubmitted input down, so the
     ;; undo entries recorded for it now point at the shifted-down text.
     ;; Runs outside the `buffer-undo-list' binding above, which would
