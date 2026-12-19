@@ -102,6 +102,7 @@
 (require 'agent-shell-project)
 (require 'agent-shell-prompt)
 (require 'agent-shell-prompt-queue)
+(require 'agent-shell-prompt-suggestion)
 (require 'agent-shell-qoder)
 (require 'agent-shell-qwen)
 (require 'agent-shell-session-restore)
@@ -873,6 +874,25 @@ Prompts are sent without switching to watch the response."
 ;; which transitions between major modes.  Make it permanent-local so
 ;; transitioning does not reset it.
 (put 'agent-shell-viewport-dismiss-on-send 'permanent-local t)
+
+(defcustom agent-shell-viewport-reply-style 'compose
+  "How `agent-shell-viewport-reply' and `agent-shell-viewport-quote-reply' reply.
+
+`compose' switches to the compose page, with the selected text, if
+any, quoted in the draft.
+
+`minibuffer' reads the reply from the minibuffer and appends it,
+after the selected text as a block quote, to the parked draft.  The
+start of that text is previewed above the prompt.  The page stays
+shown, so several parts of a response can be replied to in turn and
+sent together.  RET adds the reply to the draft; \\`C-c C-c' or
+\\`M-RET' adds it and sends the draft, as the compose page's keys do.
+
+\\<agent-shell-viewport-view-mode-map>A prefix argument on either command replies in the other style, so
+\\[universal-argument] \\[agent-shell-viewport-reply] opens the compose page on the draft."
+  :type '(choice (const :tag "Compose page" compose)
+                 (const :tag "Minibuffer, appended to the draft" minibuffer))
+  :group 'agent-shell)
 
 (defcustom agent-shell-embed-file-size-limit 102400
   "Maximum file size in bytes for embedding with ContentBlock::Resource.
@@ -1787,6 +1807,8 @@ through to `acp-make-client')."
         (cons :unknown-sessions nil)
         (cons :async-tasks nil)
         (cons :session-archived nil)
+        (cons :prompt-suggestion nil)
+        (cons :prompt-suggestions nil)
         (cons :plan-signals nil)
         (cons :usage (list (cons :total-tokens 0)
                            (cons :input-tokens 0)
@@ -1934,7 +1956,11 @@ per-start aliasing is disabled (see the `:alias-commands nil' call in
     (if-let* ((prompt (agent-shell--prompt-input)))
         (progn
           (agent-shell--busy-submit :prompt prompt :override arg)
-          (agent-shell--clear-prompt-input))
+          (agent-shell--clear-prompt-input)
+          ;; Leave history as `comint-send-input' does on an idle submit, so
+          ;; the next M-p starts from the newest entry and M-n reaches the
+          ;; suggested prompt.
+          (setq comint-input-ring-index nil))
       (when (and arg agent-shell-busy-submit-reroute-function)
         (funcall agent-shell-busy-submit-reroute-function)))))
 
@@ -2741,7 +2767,8 @@ viewport's compose buffer instead (carrying an unsent draft, or empty)."
                                                   (agent-shell-viewport--response-start)
                                                 (agent-shell-viewport--prompt-start))))
                              (min (+ start (map-elt location :offset)) (point-max)))
-                           (point-min)))))
+                           (point-min))))
+          (agent-shell-viewport--recenter))
       (agent-shell-prompt-compose)))
    (t
     (user-error "Not in an agent-shell buffer"))))
@@ -3647,6 +3674,8 @@ mouse selection or a kill where mark > point) is normalized."
   "<remap> <yank>" #'agent-shell-yank-dwim
   "<remap> <kill-ring-save>" #'agent-shell-copy-dwim
   "<remap> <comint-send-input>" #'agent-shell-submit
+  "<remap> <comint-previous-input>" #'agent-shell-previous-input
+  "<remap> <comint-next-input>" #'agent-shell-next-input
   ;; No equivalent in comint, bind explicitly.
   "M-RET" #'agent-shell-submit-override
   "M-<return>" #'agent-shell-submit-override)
@@ -5665,6 +5694,14 @@ around this call to reflect whether the update arrived out of turn."
              (when (and (listp air) (assq 'archived air))
                (agent-shell--set-session-archived
                 state (eq (map-elt air 'archived) t))))
+           ;; The prompt the agent predicts comes next, outside the AIR
+           ;; namespace.  An empty list clears it; updates that only carry
+           ;; a title have no `promptSuggestions' key.
+           (let ((meta (map-nested-elt acp-notification '(params update _meta))))
+             (when (and (listp meta) (assq 'promptSuggestions meta))
+               (agent-shell--set-prompt-suggestions
+                state (agent-shell--prompt-suggestions-from-acp
+                       (map-elt meta 'promptSuggestions)))))
            ;; Note: No need to set :last-entry-type as no text was inserted.
            nil)
           ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "config_option_update")
@@ -8906,8 +8943,6 @@ variable (see makunbound)"))
       ;; See `shell-maker-start-v2' above with :alias-commands nil
       ;; Manually alias as needed.
       (defalias 'agent-shell-clear-buffer #'shell-maker-clear-buffer)
-      (defalias 'agent-shell-previous-input #'comint-previous-input)
-      (defalias 'agent-shell-next-input #'comint-next-input)
       (defalias 'agent-shell-search-history #'shell-maker-search-history)
       (defalias 'agent-shell-newline #'newline)
       (defalias 'agent-shell-rename-buffer #'shell-maker-rename-buffer)
@@ -13885,6 +13920,7 @@ reads the buffer's prompt capabilities."
       (map-put! agent-shell--state :out-of-turn-timer nil))
 
     (agent-shell--cancel-idle-timer)
+    (agent-shell--prompt-suggestion-spend agent-shell--state)
     (agent-shell--emit-event :event 'input-submitted
                              :data (list (cons :prompt (substring-no-properties expanded-prompt))))
 
@@ -16463,6 +16499,38 @@ Optionally, get notified of completion with ON-SUCCESS function."
      :mode-id selected-mode-id
      :on-success on-success)))
 
+(defun agent-shell--model-choices (models)
+  "Return model picker choices for MODELS as (TITLE . MODEL-ID) pairs.
+
+Each title aligns the model's name and id.  When any model names its
+effort levels (:reasoning-efforts, from claude-agent-acp), every title
+also lists them, so the picker shows which efforts a model offers
+before switching to it.
+
+For example:
+
+  (agent-shell--model-choices
+   \\='(((:model-id . \"opus\") (:name . \"Opus\")
+      (:reasoning-efforts . (\"low\" \"max\")))
+     ((:model-id . \"haiku\") (:name . \"Haiku\"))))
+  => \\='((\"Opus   (opus)   effort: low/max\" . \"opus\")
+       (\"Haiku  (haiku)  no effort levels\" . \"haiku\"))"
+  (let ((columns (list (lambda (model)
+                         (map-elt model :name))
+                       (lambda (model)
+                         (format "(%s)" (map-elt model :model-id))))))
+    (when (seq-some (lambda (model) (map-elt model :reasoning-efforts)) models)
+      (setq columns
+            (append columns
+                    (list (lambda (model)
+                            (if-let* ((efforts (map-elt model :reasoning-efforts)))
+                                (concat "effort: " (string-join efforts "/"))
+                              "no effort levels"))))))
+    (seq-mapn (lambda (title model)
+                (cons title (map-elt model :model-id)))
+              (agent-shell--align-alist :data models :columns columns)
+              models)))
+
 (defun agent-shell-set-session-model (&optional on-success)
   "Set session model.
 
@@ -16482,16 +16550,7 @@ Optionally, get notified of completion with ON-SUCCESS function."
                                                        (string= (map-elt model :model-id) current-model-id))
                                                      available-models)
                                            :name)))
-         (model-choices (seq-mapn (lambda (title model)
-                                    (cons title (map-elt model :model-id)))
-                                  (agent-shell--align-alist
-                                   :data available-models
-                                   :columns (list
-                                             (lambda (model)
-                                               (map-elt model :name))
-                                             (lambda (model)
-                                               (format "(%s)" (map-elt model :model-id)))))
-                                  available-models))
+         (model-choices (agent-shell--model-choices available-models))
          (selection (completing-read "Set model: "
                                      (mapcar #'car model-choices)
                                      nil t nil nil
