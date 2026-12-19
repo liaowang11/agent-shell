@@ -74,6 +74,8 @@
 (declare-function agent-shell--delete-fragment "agent-shell")
 (declare-function agent-shell--jump-to-latest-pending-prompt-in-all-buffers "agent-shell")
 (declare-function agent-shell--emit-event "agent-shell")
+(declare-function agent-shell--render-tool-call-fragment "agent-shell")
+(declare-function agent-shell--save-tool-call "agent-shell")
 (declare-function agent-shell--state "agent-shell")
 (declare-function agent-shell--update-fragment "agent-shell")
 (declare-function agent-shell-markdown-convert "agent-shell-markdown")
@@ -105,6 +107,62 @@ For example:
   (when-let* ((questions (map-elt raw-input 'questions))
               ((not (seq-empty-p questions))))
     (seq-every-p (lambda (question) (map-elt question 'question)) questions)))
+
+(defun agent-shell-elicitation--generic-title-p (title)
+  "Return non-nil when TITLE is nil, empty, or a generic ask-question name.
+
+For example:
+
+  (agent-shell-elicitation--generic-title-p \"Run ask_question\")
+  => t
+
+  (agent-shell-elicitation--generic-title-p \"Which colour?\")
+  => nil"
+  (or (null title)
+      (let ((trimmed (string-trim title)))
+        (or (string-empty-p trimmed)
+            (string-match-p "\\`\\(?:run \\)?ask[_ ]question\\'"
+                            (downcase trimmed))))))
+
+(defun agent-shell-elicitation--questionnaire-title (raw-input)
+  "Return a tool-call title built from RAW-INPUT's questions, or nil.
+
+For a single question, returns its text; for multiple questions, appends
+\"(+N more)\".
+
+For example:
+
+  (agent-shell-elicitation--questionnaire-title
+   \\='((questions . [((question . \"Which colour?\"))
+                   ((question . \"Which size?\"))])))
+  => \"Which colour? (+1 more)\""
+  (when (agent-shell-elicitation--questionnaire-p raw-input)
+    (let* ((questions (append (map-elt raw-input 'questions) nil))
+           (first (map-elt (car questions) 'question)))
+      (if (cdr questions)
+          (format "%s (+%d more)" first (1- (length questions)))
+        first))))
+
+(defun agent-shell-elicitation--format-questionnaire (raw-input)
+  "Format RAW-INPUT's questions as readable prose, or nil when not one.
+
+Used when a completed questionnaire tool call has no agent-supplied
+content or recorded answer, such as on session restore.
+
+For example:
+
+  (agent-shell-elicitation--format-questionnaire
+   \\='((questions . [((question . \"Colour?\")) ((question . \"Size?\"))])))
+  => \"1. Colour?\\n2. Size?\""
+  (when (agent-shell-elicitation--questionnaire-p raw-input)
+    (let ((questions (append (map-elt raw-input 'questions) nil)))
+      (if (cdr questions)
+          (string-join
+           (seq-map-indexed (lambda (question index)
+                              (format "%d. %s" (1+ index) (map-elt question 'question)))
+                            questions)
+           "\n")
+        (map-elt (car questions) 'question)))))
 
 (cl-defun agent-shell-elicitation--pending-for-tool-call-p (&key state tool-call-id)
   "Return non-nil when a form raised for TOOL-CALL-ID in STATE awaits an answer.
@@ -277,11 +335,37 @@ as a second question rather than as part of the one it answers.")
 (defun agent-shell-elicitation--custom-answer-for (schema)
   "Return the field key SCHEMA declares itself the free-text companion of.
 
-Returns nil for an ordinary field.  See
-`agent-shell-elicitation--custom-answer-meta-key'."
-  (map-nested-elt schema (list '_meta
-                               agent-shell-elicitation--custom-answer-meta-key
-                               'questionId)))
+Checks both `_meta._askUserQuestionCustomAnswer' and
+`_meta.jetbrains.air.customAnswer'.  Returns nil for an ordinary field.
+See `agent-shell-elicitation--custom-answer-meta-key'."
+  (or (map-nested-elt schema (list '_meta
+                                    agent-shell-elicitation--custom-answer-meta-key
+                                    'questionId))
+      (map-nested-elt schema '(_meta jetbrains air customAnswer questionId))))
+
+(defun agent-shell-elicitation--convention-custom-answer-for (field fields)
+  "Return the select key FIELD is a naming-convention \"Other\" box for, or nil.
+
+Matches an optional unlinked string field titled \"Other\" whose key is
+`<select>_other', where `<select>' is a select in FIELDS.  That is how
+Antigravity names its free-text companions, with no `_meta' marker.
+
+For example, given `q1' (a select) and optional `q1_other' titled \"Other\":
+
+  => \"q1\""
+  (when-let* (((eq (map-elt field :type) 'string))
+              ((not (map-elt field :required)))
+              ((not (map-elt field :custom-answer-for)))
+              ((equal (downcase (or (map-elt field :title) "")) "other"))
+              (key (map-elt field :key))
+              ((string-match "\\`\\(.+\\)_other\\'" key))
+              (parent-key (match-string 1 key))
+              ((seq-find (lambda (each)
+                           (and (equal (map-elt each :key) parent-key)
+                                (memq (map-elt each :type)
+                                      '(single-select multi-select))))
+                         fields)))
+    parent-key))
 
 (defun agent-shell-elicitation--custom-suffix-parent (key)
   "Return the select key KEY names as a `<key>_custom' companion, or nil.
@@ -309,7 +393,10 @@ the select keyed `<key>'.  claude-agent-acp names its \"Other\" fields
 that way but only sends the marker to JetBrains AIR.  Pass INFER-BY-NAME
 only for forms known to come from an ask-the-user tool, where that
 naming is the bridge's own, so a server's field that merely happens to
-end in `_custom' is never taken for a companion.
+end in `_custom' is never taken for a companion.  An optional text
+field titled \"Other\" keyed `<key>_other' is folded whatever the
+form's source: Antigravity marks its companions only that
+way (see `agent-shell-elicitation--convention-custom-answer-for').
 
 A companion whose named field is missing, or is not a select, is left
 alone and renders as the ordinary text field it is.
@@ -324,7 +411,9 @@ For example, given a select `question_0' and a companion naming it:
                               (parent-key (or (map-elt field :custom-answer-for)
                                               (when infer-by-name
                                                 (agent-shell-elicitation--custom-suffix-parent
-                                                 (map-elt field :key)))))
+                                                 (map-elt field :key)))
+                                              (agent-shell-elicitation--convention-custom-answer-for
+                                               field fields)))
                               (parent (seq-find (lambda (each)
                                                   (equal (map-elt each :key) parent-key))
                                                 fields))
@@ -646,26 +735,71 @@ control resolves back to it either way."
 
 ;;; Rendering
 
+(defvar agent-shell-elicitation-form-map
+  (let ((map (make-sparse-keymap)))
+    (dotimes (n 9)
+      (define-key map (number-to-string (1+ n)) #'agent-shell-elicitation-pick-option))
+    ;; y as a permission dialog allows with.  Not n to decline: the
+    ;; viewport moves to the next item with n, and walking down through
+    ;; a form would decline it.
+    (define-key map "y" #'agent-shell-elicitation-submit)
+    (define-key map "d" #'agent-shell-elicitation-decline)
+    (define-key map (kbd "C-c C-c") #'agent-shell-elicitation-interrupt)
+    (define-key map [remap self-insert-command] #'ignore)
+    map)
+  "Keymap active anywhere on a pending elicitation form.
+
+Applied as a `keymap' text property over the whole form, question and
+headings included, rather than on its controls alone: a form arrives
+with point on its question, which is not a control, and answering from
+there is the point of having keys at all.  Outside the form nothing is
+shadowed.
+
+\\<agent-shell-elicitation-form-map>A digit picks that option of the question at point, or of the first
+question when point is above them all.  From anywhere in the form but
+its text fields (see `agent-shell-elicitation-text-field-map'),
+\\[agent-shell-elicitation-submit] submits, \\[agent-shell-elicitation-decline] declines and \\[agent-shell-elicitation-interrupt] cancels.  Typing
+runs `ignore' rather than erroring, since the text is read-only.
+
+Parent of `agent-shell-elicitation-map', so rebinding a key here
+reaches the controls too.  Rebind with `define-key' rather than `setq':
+already rendered forms hold on to this keymap object.")
+
 (defvar agent-shell-elicitation-map
   (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map agent-shell-elicitation-form-map)
     (define-key map (kbd "RET") #'agent-shell-elicitation-act)
     (define-key map [mouse-1] #'agent-shell-elicitation-act)
-    (define-key map [remap self-insert-command] #'ignore)
-    (define-key map (kbd "C-c C-c") #'agent-shell-elicitation-interrupt)
     map)
   "Keymap active on an elicitation form's controls.
 
 Applied as a `keymap' text property by
 `agent-shell-elicitation--make-control', so it reaches the options,
-fields and buttons and nothing else.  Scoping the keys to that text is
-what leaves the rest of the buffer alone: RET still submits the prompt
-and typing still inserts everywhere outside a control.
+fields and buttons and nothing else.  Scoping RET to that text is what
+leaves the rest of the buffer alone: RET still submits the prompt
+everywhere outside a control.
 
-Typing on a control runs `ignore' rather than erroring, since that text
-is read-only.
+Everything else comes from its parent, `agent-shell-elicitation-form-map'.
 
 Rebind with `define-key' rather than `setq': already rendered forms hold
 on to this keymap object.")
+
+(defvar agent-shell-elicitation-text-field-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map agent-shell-elicitation-map)
+    (map-keymap (lambda (event _)
+                  (when (and (characterp event) (aref printable-chars event))
+                    (define-key map (vector event)
+                                #'agent-shell-elicitation-type-into-field)))
+                agent-shell-elicitation-form-map)
+    (define-key map [remap self-insert-command] #'agent-shell-elicitation-type-into-field)
+    map)
+  "Keymap active on an elicitation form's text fields.
+
+Typing there starts editing the field with what was typed, the form's
+own printable keys included: an answer starting with y would otherwise
+submit the form.  Everything else comes from its parent,
+`agent-shell-elicitation-map'.")
 
 (defconst agent-shell-elicitation--indent "    "
   "Indentation shared by every line of a rendered form.")
@@ -722,6 +856,52 @@ KEYMAP is applied as the `keymap' property and defaults to
       (let ((at (if (natnump navigable) navigable 0)))
         (put-text-property at (1+ at) 'agent-shell-elicitation-navigable t control)))
     control))
+
+(cl-defun agent-shell-elicitation--make-form-text (&key text id key)
+  "Return TEXT carrying the form keys for elicitation ID's field KEY.
+
+Wherever TEXT has no keymap of its own, `agent-shell-elicitation-form-map'
+is applied, so a control keeps its own map, which inherits from that one
+anyway.  Wherever it has no `agent-shell-elicitation-scope' yet, ID and
+KEY are recorded there, which is how a digit pressed on a heading or
+description knows which question it answers.  KEY is nil for text
+belonging to no question, such as the form's own question line.
+
+Both fill gaps rather than overwrite, so a whole form can go through
+here after its questions have, and each question keeps its scope."
+  (let ((text (copy-sequence text))
+        (scope (list (cons :id id) (cons :key key))))
+    (dolist (fill (list (cons 'keymap agent-shell-elicitation-form-map)
+                        (cons 'agent-shell-elicitation-scope scope)))
+      (let ((start 0))
+        (while (< start (length text))
+          (let ((end (next-single-property-change start (car fill) text (length text))))
+            (unless (get-text-property start (car fill) text)
+              (put-text-property start end (car fill) (cdr fill) text))
+            (setq start end)))))
+    (put-text-property 0 (length text) 'rear-nonsticky t text)
+    text))
+
+(defun agent-shell-elicitation--key-label (text command)
+  "Return TEXT followed by the key running COMMAND on a form, when it has one.
+
+Read from `agent-shell-elicitation-form-map' rather than written out, so
+a rebound key is what the label names.
+
+For example, \"Submit\" with `agent-shell-elicitation-submit' returns
+\"Submit (y)\" with the default bindings."
+  (if-let* ((key (seq-find (lambda (key) (not (mouse-event-p (aref key 0))))
+                           (where-is-internal
+                            command (list agent-shell-elicitation-form-map)))))
+      (format "%s (%s)" text (key-description key))
+    text))
+
+(defun agent-shell-elicitation--number-title (number title)
+  "Return TITLE prefixed with the digit picking it, when NUMBER has one.
+Only 1 to 9 are bound, so any other NUMBER leaves TITLE alone."
+  (if (<= 1 number 9)
+      (format "%d. %s" number title)
+    title))
 
 (defun agent-shell-elicitation--box (text)
   "Return TEXT drawn as a button, matching `agent-shell--make-button'.
@@ -782,6 +962,35 @@ Checkboxes for a multi-select, radio buttons otherwise."
         (multi "[ ]")
         (selected "(*)")
         (t "( )")))
+
+(defun agent-shell-elicitation--with-wrap-prefix (text prefix)
+  "Return TEXT with `wrap-prefix' set to PREFIX.
+
+For example:
+
+  (get-text-property 0 \\='wrap-prefix
+                     (agent-shell-elicitation--with-wrap-prefix \"abc\" \"  \"))
+  => \"  \""
+  ;; Marked so the fragment's own indent keeps it (see
+  ;; `agent-shell-ui--indent-text').
+  (agent-shell--add-text-properties text 'wrap-prefix prefix
+                                    'agent-shell-ui-nested-prefix t))
+
+(defun agent-shell-elicitation--custom-description (field custom)
+  "Return CUSTOM's description for FIELD, dropping redundant prompt copies.
+
+Antigravity's companion repeats \"Optional free-form answer to: <question>\"
+verbatim beneath the options; return nil when it matches FIELD's heading.
+
+For example, when FIELD is titled \"Colour\" and CUSTOM's description is
+\"Optional free-form answer to: Colour\":
+
+  => nil"
+  (when-let* ((description (map-elt custom :description)))
+    (unless (equal description
+                   (concat "Optional free-form answer to: "
+                           (agent-shell-elicitation--field-heading field)))
+      description)))
 
 (cl-defun agent-shell-elicitation--make-option-line (&key id field value title description
                                                          action multi selected preview hint
@@ -895,28 +1104,32 @@ field as the agent laid it out, not as rendered here.
 
 INDENT is the leading whitespace every option sits at."
   (append
-   (seq-map (lambda (option)
-              (agent-shell-elicitation--make-option-line
-               :id id :field field
-               :value (map-elt option :value)
-               :title (map-elt option :title)
-               :description (map-elt option :description)
-               :action (if multi 'toggle 'select)
-               :multi multi
-               :selected (if multi
-                             (and (member (map-elt option :value) value) t)
-                           (equal (map-elt option :value) value))
-               :preview (map-elt option :preview)
-               :indent indent))
-            (map-elt field :options))
+   (seq-map-indexed
+    (lambda (option index)
+      (agent-shell-elicitation--make-option-line
+       :id id :field field
+       :value (map-elt option :value)
+       :title (agent-shell-elicitation--number-title
+               (1+ index) (map-elt option :title))
+       :description (map-elt option :description)
+       :action (if multi 'toggle 'select)
+       :multi multi
+       :selected (if multi
+                     (and (member (map-elt option :value) value) t)
+                   (equal (map-elt option :value) value))
+       :preview (map-elt option :preview)
+       :indent indent))
+    (map-elt field :options))
    (when custom
      (list (agent-shell-elicitation--make-option-line
             :id id :field custom
-            :title (if custom-value
-                       (format "%s: %s"
-                               (agent-shell-elicitation--field-heading custom)
-                               custom-value)
-                     (agent-shell-elicitation--field-heading custom))
+            :title (agent-shell-elicitation--number-title
+                    (1+ (length (map-elt field :options)))
+                    (if custom-value
+                        (format "%s: %s"
+                                (agent-shell-elicitation--field-heading custom)
+                                custom-value)
+                      (agent-shell-elicitation--field-heading custom)))
             :action 'custom
             :multi t
             :selected (and custom-value t)
@@ -946,8 +1159,8 @@ For example, the second single-select of a form renders as:
 
     2. Which colour?
 
-         (*) Red
-         ( ) Blue"
+         (*) 1. Red
+         ( ) 2. Blue"
   (let* ((heading (agent-shell-elicitation--field-heading field))
          (description (map-elt field :description))
          (muted (when description
@@ -982,10 +1195,14 @@ For example, the second single-select of a form renders as:
                     (when muted
                       (concat agent-shell-elicitation--indent "    " muted))))
              ('unsupported
-              (list (concat agent-shell-elicitation--indent heading)
-                    (format "%sUnsupported field type \"%s\", left unanswered."
-                            agent-shell-elicitation--indent
-                            (map-elt field :raw-type))))
+              (list (propertize (concat agent-shell-elicitation--indent heading)
+                                'font-lock-face 'agent-shell-section-heading
+                                'wrap-prefix agent-shell-elicitation--indent)
+                    (agent-shell-elicitation--with-wrap-prefix
+                     (format "%sUnsupported field type \"%s\", left unanswered."
+                             agent-shell-elicitation--indent
+                             (map-elt field :raw-type))
+                     agent-shell-elicitation--indent)))
              (_
               (list (when muted
                       (concat agent-shell-elicitation--indent muted))
@@ -996,7 +1213,8 @@ For example, the second single-select of a form renders as:
                                                (agent-shell-elicitation--render-value field value)
                                              agent-shell-elicitation--empty-value))
                              :id id :key (map-elt field :key) :action 'read
-                             :hint "edit this field"))))))
+                             :hint "edit this field"
+                             :keymap agent-shell-elicitation-text-field-map))))))
      "\n")))
 
 (defun agent-shell-elicitation--answered-p (elicitation field)
@@ -1085,18 +1303,22 @@ missing field rather than sending an invalid response."
              agent-shell-elicitation--indent
              (unless unanswerable
                (concat (agent-shell-elicitation--make-control
-                        :text (agent-shell-elicitation--box "Submit")
+                        :text (agent-shell-elicitation--box
+                               (agent-shell-elicitation--key-label
+                                "Submit" #'agent-shell-elicitation-submit))
                         :id (map-elt elicitation :id) :action 'submit
                         :hint "submit this form")
                        " "))
              (agent-shell-elicitation--make-control
-              :text (agent-shell-elicitation--box "Decline")
+              :text (agent-shell-elicitation--box
+                     (agent-shell-elicitation--key-label
+                      "Decline" #'agent-shell-elicitation-decline))
               :id (map-elt elicitation :id) :action 'decline
               :hint "decline this form"))))
      "\n\n")))
 
-(defun agent-shell-elicitation--make-answer-lines (elicitation)
-  "Return one \"Question: answer\" line per question ELICITATION answered.
+(defun agent-shell-elicitation--make-answer-texts (elicitation)
+  "Return one \"Question: answer\" string per question ELICITATION answered.
 
 Read from the same answers the response carries, so a settled form and
 the wire can never disagree."
@@ -1104,11 +1326,28 @@ the wire can never disagree."
               (when-let* ((answer (agent-shell-elicitation--field-answer
                                    :field field
                                    :values (map-elt elicitation :values))))
-                (format "%s%s: %s"
-                        agent-shell-elicitation--indent
+                (format "%s: %s"
                         (agent-shell-elicitation--field-heading field)
                         (map-elt answer :display))))
             (agent-shell-elicitation--answerable (map-elt elicitation :fields))))
+
+(defun agent-shell-elicitation--make-answer-lines (elicitation)
+  "Return indented \"Question: answer\" lines for ELICITATION."
+  (seq-map (lambda (line)
+             (agent-shell-elicitation--with-wrap-prefix
+              (concat agent-shell-elicitation--indent line)
+              agent-shell-elicitation--indent))
+           (agent-shell-elicitation--make-answer-texts elicitation)))
+
+(defun agent-shell-elicitation--make-tool-call-summary (elicitation)
+  "Return an unindented Q&A summary string for ELICITATION's tool call body."
+  (pcase (map-elt elicitation :status)
+    ('answered
+     (if-let* ((answers (agent-shell-elicitation--make-answer-texts elicitation)))
+         (string-join answers "\n")
+       "Answered with no input"))
+    ('declined "Declined")
+    (_ "Cancelled")))
 
 (defun agent-shell-elicitation--make-settled-text (elicitation)
   "Return ELICITATION's body once it has been answered, declined or cancelled.
@@ -1133,7 +1372,10 @@ so walking both would render one question twice.
 Selects are numbered when there is more than one of them, so a long form
 reads as a list of questions.  A lone field under a message drops its
 title: the message is already its question, and the title only a short
-label for it."
+label for it.
+
+Each block carries the form keys scoped to its question, so a digit
+pressed on its heading picks from its options."
   (let* ((fields (agent-shell-elicitation--answerable (map-elt elicitation :fields)))
          (selects (seq-filter (lambda (field)
                                 (memq (map-elt field :type)
@@ -1142,18 +1384,21 @@ label for it."
          (hide-heading (and (map-elt elicitation :message)
                             (length= fields 1))))
     (seq-map (lambda (field)
-               (agent-shell-elicitation--make-field-text
+               (agent-shell-elicitation--make-form-text
+                :text (agent-shell-elicitation--make-field-text
+                       :id (map-elt elicitation :id)
+                       :field field
+                       :value (map-nested-elt elicitation (list :values (map-elt field :key)))
+                       :custom (agent-shell-elicitation--field
+                                elicitation (map-elt field :custom-key))
+                       :custom-value (map-nested-elt
+                                      elicitation (list :values (map-elt field :custom-key)))
+                       :number (when-let* (((length> selects 1))
+                                           (position (seq-position selects field #'eq)))
+                                 (1+ position))
+                       :hide-heading hide-heading)
                 :id (map-elt elicitation :id)
-                :field field
-                :value (map-nested-elt elicitation (list :values (map-elt field :key)))
-                :custom (agent-shell-elicitation--field
-                         elicitation (map-elt field :custom-key))
-                :custom-value (map-nested-elt
-                               elicitation (list :values (map-elt field :custom-key)))
-                :number (when-let* (((length> selects 1))
-                                    (position (seq-position selects field #'eq)))
-                          (1+ position))
-                :hide-heading hide-heading))
+                :key (map-elt field :key)))
              fields)))
 
 (defun agent-shell-elicitation--add-wrap-prefixes (text)
@@ -1224,26 +1469,28 @@ For example:
 
        1. Which approach should I take?
 
-            (*) Refactor first
-            ( ) Add first
+            (*) 1. Refactor first
+            ( ) 2. Add first
 
        2. Which tests should run?
 
-            [x] Unit
-            [ ] Integration
+            [x] 1. Unit
+            [ ] 2. Integration
 
-        Submit   Decline
+        Submit (y)   Decline (d)
 
    ╰─"
-  (let* ((question (when-let* ((message (map-elt elicitation :message)))
+  (let* ((pending (eq (map-elt elicitation :status) 'pending))
+         (question (when-let* ((message (map-elt elicitation :message)))
                      (propertize (concat agent-shell-elicitation--indent message)
-                                 'font-lock-face 'agent-shell-input)))
-         (sections (if (eq (map-elt elicitation :status) 'pending)
+                                 'font-lock-face 'agent-shell-input
+                                 'wrap-prefix agent-shell-elicitation--indent)))
+         (sections (if pending
                        (append (agent-shell-elicitation--make-field-texts elicitation)
                                (list (agent-shell-elicitation--make-buttons elicitation)))
                      (list (agent-shell-elicitation--make-settled-text elicitation))))
-         (body (delq nil (cons question sections))))
-    (format "╭─
+         (body (delq nil (cons question sections)))
+         (text (format "╭─
 
 %s
 
@@ -1254,6 +1501,11 @@ For example:
                                   (car body))
                                 (cdr body))
                           "\n\n")))))
+    ;; The whole box, borders and blank lines included, so the keys do
+    ;; not stop working wherever point happens to sit on it.
+    (if pending
+        (agent-shell-elicitation--make-form-text :text text :id (map-elt elicitation :id))
+      text)))
 
 
 ;;; Requests
@@ -1308,11 +1560,15 @@ would claim a capability we do not have."
            (cons :tool-call-id tool-call-id)
            ;; The adapter emits the `tool_call' before the elicitation
            ;; referencing it, so a question already showing as that
-           ;; call's title would otherwise be rendered twice.
-           (cons :message (unless (and tool-call-id
-                                       (equal question
-                                              (map-nested-elt
-                                               state (list :tool-calls tool-call-id :title))))
+           ;; call's title would otherwise be rendered twice.  Also drop
+           ;; Antigravity's generic boilerplate message on a 1-question
+           ;; form so point lands directly on the question heading.
+           (cons :message (unless (or (and tool-call-id
+                                           (equal question
+                                                  (map-nested-elt
+                                                   state (list :tool-calls tool-call-id :title))))
+                                      (and (equal question "The agent has a question.")
+                                           (= (length (agent-shell-elicitation--answerable fields)) 1)))
                             question))
            (cons :fields fields)
            (cons :values (agent-shell-elicitation--initial-values fields))
@@ -1365,8 +1621,19 @@ Anything else -- an elicitation from an MCP server, or one scoped to a
 request rather than a session -- has no tool call behind it, so the
 settled form stays as the only record of what was asked."
   (if (agent-shell-elicitation--tool-call-records-p :state state :id id)
-      (agent-shell--delete-fragment
-       :state state :block-id (format "elicitation-%s" id))
+      (progn
+        (agent-shell--delete-fragment
+         :state state :block-id (format "elicitation-%s" id))
+        (when-let* ((elicitation (agent-shell-elicitation--get state id))
+                    (tool-call-id (map-elt elicitation :tool-call-id))
+                    (tool-call (map-nested-elt state (list :tool-calls tool-call-id))))
+          (agent-shell--save-tool-call
+           state tool-call-id
+           (list (cons :elicitation-body
+                       (agent-shell-elicitation--make-tool-call-summary elicitation))))
+          (when (map-elt tool-call :group-id)
+            (agent-shell--render-tool-call-fragment
+             :state state :tool-call-id tool-call-id))))
     (agent-shell-elicitation--render :state state :id id)))
 
 (cl-defun agent-shell-elicitation--tool-call-records-p (&key state id)
@@ -1384,6 +1651,10 @@ settled form stays as the only record of what was asked."
                                :existing-only t)))
     (with-current-buffer viewport-buffer
       (agent-shell-elicitation-jump-to-latest-form))))
+
+(defvar agent-shell-elicitation--stay nil
+  "Non-nil while a command run away from its form is answering it.
+Answering then leaves point alone instead of jumping to the next prompt.")
 
 (cl-defun agent-shell-elicitation--respond (&key state id action)
   "Answer elicitation ID in STATE with ACTION and settle its form.
@@ -1413,7 +1684,8 @@ cannot respond to one request twice."
                                  (equal (map-elt request :id) id)))
                           (map-elt state :active-requests)))
     (agent-shell-elicitation--settle :state state :id id)
-    (agent-shell--jump-to-latest-pending-prompt-in-all-buffers :state state)
+    (unless agent-shell-elicitation--stay
+      (agent-shell--jump-to-latest-pending-prompt-in-all-buffers :state state))
     ;; Both of these read buffer-local state (the transcript path, the
     ;; event subscriptions), and answering can be driven from the
     ;; viewport buffer, so resolve them against the shell.
@@ -1448,6 +1720,19 @@ is never coming."
               ;; Copied, since responding rewrites `:elicitations'.
               (copy-sequence (map-elt state :elicitations))
               nil))
+
+
+(cl-defun agent-shell-elicitation--abandon-pending (&key state)
+  "Settle STATE's pending forms as cancelled, answering nothing.
+
+For a turn that failed: the agent no longer waits for an answer and may
+no longer be running, but the forms on screen would still offer one."
+  (dolist (entry (copy-sequence (map-elt state :elicitations)))
+    (when (eq (map-elt (cdr entry) :status) 'pending)
+      (agent-shell-elicitation--put
+       state (car entry)
+       (agent-shell-elicitation--assoc-put (cdr entry) :status 'cancelled))
+      (agent-shell-elicitation--settle :state state :id (car entry)))))
 
 
 ;;; Commands
@@ -1567,26 +1852,30 @@ setting several renders once rather than through in-between forms."
 A nil VALUE removes the field, so it is omitted from the response."
   (agent-shell-elicitation--set-values state id (list (cons key value))))
 
-(defun agent-shell-elicitation-act ()
-  "Act on the elicitation control at point.
+(defun agent-shell-elicitation--pending (state id)
+  "Return elicitation ID's entry in STATE, or signal when it is not pending."
+  (let ((elicitation (agent-shell-elicitation--get state id)))
+    (unless (and elicitation (eq (map-elt elicitation :status) 'pending))
+      (user-error "This question is no longer awaiting an answer"))
+    elicitation))
 
-Reads which elicitation, field and option the control names from its
-text properties, then mutates the authoritative entry in the variable
-`agent-shell--state' and re-renders.  Named rather than a per-control
-closure so it stays rebindable (see issue #759)."
-  (declare (modes agent-shell-mode))
-  (interactive)
-  (let ((control (agent-shell-elicitation--control-at-point))
-        (shell-buffer (agent-shell-elicitation--shell-buffer))
-        (acted-in (current-buffer)))
-    (unless control
-      (user-error "No question control at point"))
+(defun agent-shell-elicitation--perform (control &optional stay)
+  "Do what CONTROL says, then return point to it unless STAY.
+
+CONTROL names an elicitation, field, option and action, the way the
+`agent-shell-elicitation-control' property of rendered text does, so
+every command drives the form the same way whether it read CONTROL at
+point or built it from a key.
+
+Pass STAY when the command ran away from the form, so point is left
+where it was, in the prompt being typed in, say."
+  (let ((shell-buffer (agent-shell-elicitation--shell-buffer))
+        (acted-in (current-buffer))
+        (agent-shell-elicitation--stay stay))
     (with-current-buffer shell-buffer
       (let* ((state (agent-shell--state))
              (id (map-elt control :id))
-             (elicitation (agent-shell-elicitation--get state id)))
-        (unless (and elicitation (eq (map-elt elicitation :status) 'pending))
-          (user-error "This question is no longer awaiting an answer"))
+             (elicitation (agent-shell-elicitation--pending state id)))
         (pcase (map-elt control :action)
           ;; Picking the option already picked clears it, so an optional
           ;; question can be left unanswered again.
@@ -1637,8 +1926,154 @@ closure so it stays rebindable (see issue #759)."
            ;; left to carry on, the agent does not know why it was
            ;; declined, so stop and let the user course-correct.
            (agent-shell-interrupt t)))))
-    (with-current-buffer acted-in
-      (agent-shell-elicitation--goto-control control))))
+    (unless stay
+      (with-current-buffer acted-in
+        (agent-shell-elicitation--goto-control control)))))
+
+(defun agent-shell-elicitation-act ()
+  "Act on the elicitation control at point.
+
+Reads which elicitation, field and option the control names from its
+text properties, then mutates the authoritative entry in the variable
+`agent-shell--state' and re-renders.  Named rather than a per-control
+closure so it stays rebindable (see issue #759)."
+  (declare (modes agent-shell-mode))
+  (interactive)
+  (agent-shell-elicitation--perform
+   (or (agent-shell-elicitation--control-at-point)
+       (user-error "No question control at point"))))
+
+(defun agent-shell-elicitation-type-into-field ()
+  "Edit the text field at point, starting with the key just typed."
+  (declare (modes agent-shell-mode))
+  (interactive)
+  (push last-command-event unread-command-events)
+  (condition-case err
+      (agent-shell-elicitation-act)
+    ;; Unread, the key would run again as a command of its own.
+    (t (when (eq (car unread-command-events) last-command-event)
+         (pop unread-command-events))
+       (signal (car err) (cdr err)))))
+
+(defun agent-shell-elicitation--scope-at-point ()
+  "Return the elicitation and field the form text at point belongs to.
+The result has `:id' and `:key', and is nil outside a pending form."
+  (or (agent-shell-elicitation--control-at-point)
+      (get-text-property (point) 'agent-shell-elicitation-scope)))
+
+(defun agent-shell-elicitation--newest-pending-id ()
+  "Return the id of the form that arrived last and is still pending, or nil.
+
+Read from `:active-requests', which gains a form when it arrives and
+loses it when it is answered.  Not from `:elicitations': storing a
+form moves it to the front, so its order says which one was touched
+last rather than which one the agent asked last."
+  (with-current-buffer (agent-shell-elicitation--shell-buffer)
+    (map-elt (seq-find (lambda (request)
+                         (equal (map-elt request :method) "elicitation/create"))
+                       (map-elt (agent-shell--state) :active-requests))
+             :id)))
+
+(defun agent-shell-elicitation--target ()
+  "Return the form a command acts on, and whether point is on it.
+
+The form at point when there is one, otherwise the newest pending one,
+so a command bound across the whole buffer, or run from the prompt,
+still has a form to answer.  Returns (SCOPE . ON-FORM), where SCOPE has
+`:id' and `:key' as `agent-shell-elicitation--scope-at-point' does."
+  (if-let* ((scope (agent-shell-elicitation--scope-at-point)))
+      (cons scope t)
+    (cons (list (cons :id (or (agent-shell-elicitation--newest-pending-id)
+                              (user-error "No question awaiting an answer")))
+                (cons :key nil))
+          nil)))
+
+(defun agent-shell-elicitation--question-key (elicitation key)
+  "Return the key of the question in ELICITATION a digit at KEY picks from.
+
+That is KEY's own select, the select KEY is the free-text answer of,
+or, from anywhere else in the form, its first select.  Nil when the
+form asks no multiple-choice question at all."
+  (let ((field (agent-shell-elicitation--field elicitation key))
+        (select-p (lambda (field)
+                    (memq (map-elt field :type) '(single-select multi-select)))))
+    (cond ((map-elt field :folded-into))
+          ((funcall select-p field) key)
+          (t (map-elt (seq-find select-p (map-elt elicitation :fields)) :key)))))
+
+(defun agent-shell-elicitation--option-controls (elicitation key)
+  "Return the controls of select KEY in ELICITATION, in numbered order.
+
+One per option, then one for the free-text answer when the question has
+one, built the way `agent-shell-elicitation--make-option-line' renders
+them, so point can find the one just picked."
+  (let* ((id (map-elt elicitation :id))
+         (field (agent-shell-elicitation--field elicitation key))
+         (action (if (eq (map-elt field :type) 'multi-select) 'toggle 'select)))
+    (append
+     (seq-map (lambda (option)
+                (list (cons :id id) (cons :key key)
+                      (cons :value (map-elt option :value)) (cons :action action)))
+              (map-elt field :options))
+     (when-let* ((custom-key (map-elt field :custom-key))
+                 ((agent-shell-elicitation--field elicitation custom-key)))
+       (list (list (cons :id id) (cons :key custom-key)
+                   (cons :value nil) (cons :action 'custom)))))))
+
+(defun agent-shell-elicitation-pick-option (number)
+  "Pick option NUMBER of the question at point.
+
+Bound to the digits in `agent-shell-elicitation-form-map', which name
+the option they pick.  Point above every question, on the form's own
+question line where it arrives, picks from the first one.  In a
+multi-select, picking an option again unticks it, and the number after
+the last option is the free-text answer, when there is one.
+
+Run away from any form, it picks from the first question of the newest
+pending one and leaves point where it is.
+
+Run from a key other than a digit, NUMBER is read from the minibuffer."
+  (declare (modes agent-shell-mode))
+  (interactive (list (if (and (characterp last-command-event)
+                              (<= ?1 last-command-event ?9))
+                         (- last-command-event ?0)
+                       (read-number "Option: "))))
+  (pcase-let ((`(,scope . ,on-form) (agent-shell-elicitation--target)))
+    (agent-shell-elicitation--perform
+     (with-current-buffer (agent-shell-elicitation--shell-buffer)
+       (let* ((elicitation (agent-shell-elicitation--pending
+                            (agent-shell--state) (map-elt scope :id)))
+              (key (or (agent-shell-elicitation--question-key
+                        elicitation (map-elt scope :key))
+                       (user-error "No options to pick in this form"))))
+         (or (and (> number 0)
+                  (nth (1- number)
+                       (agent-shell-elicitation--option-controls elicitation key)))
+             (user-error "No option %d" number))))
+     (not on-form))))
+
+(defun agent-shell-elicitation--form-command (action)
+  "Run the form-wide ACTION, `submit' or `decline', for the form at point.
+Away from any form, run it for the newest pending one."
+  (pcase-let ((`(,scope . ,on-form) (agent-shell-elicitation--target)))
+    (agent-shell-elicitation--perform
+     (list (cons :id (map-elt scope :id))
+           (cons :key nil) (cons :value nil) (cons :action action))
+     (not on-form))))
+
+(defun agent-shell-elicitation-submit ()
+  "Submit the form at point, as its Submit button does.
+Away from any form, submit the newest pending one."
+  (declare (modes agent-shell-mode))
+  (interactive)
+  (agent-shell-elicitation--form-command 'submit))
+
+(defun agent-shell-elicitation-decline ()
+  "Decline the form at point, as its Decline button does.
+Away from any form, decline the newest pending one."
+  (declare (modes agent-shell-mode))
+  (interactive)
+  (agent-shell-elicitation--form-command 'decline))
 
 (cl-defun agent-shell-elicitation--submit (&key state id)
   "Submit elicitation ID in STATE, or say why it cannot be submitted."
