@@ -106,6 +106,7 @@
 (require 'agent-shell-qwen)
 (require 'agent-shell-session-restore)
 (require 'agent-shell-styles)
+(require 'agent-shell-subagents)
 (require 'agent-shell-update)
 (require 'agent-shell-usage)
 (require 'agent-shell-worktree)
@@ -540,46 +541,124 @@ bullet, while a body of prose is untouched."
         (save-restriction
           (narrow-to-region (prop-match-beginning match)
                             (prop-match-end match))
-          (when (or (save-excursion
-                      (goto-char (point-min))
-                      (re-search-forward regexp nil t))
-                    ;; A list item whose newline never arrived.
-                    (save-excursion
-                      (goto-char (point-max))
-                      (beginning-of-line)
-                      (and (looking-at
-                            agent-shell-markdown--list-item-last-line-regexp)
-                           (not (get-text-property
-                                 (point) 'agent-shell-markdown-list-rendered))
-                           (not (agent-shell-markdown--rendered-list-marker-p
-                                 (match-beginning 2) (match-end 2)))))
-                    ;; A blockquote line or header whose newline never
-                    ;; arrived.  A rendered header has lost its `#'s.
-                    (save-excursion
-                      (goto-char (point-max))
-                      (beginning-of-line)
-                      (or (and (looking-at-p
-                                agent-shell-markdown--blockquote-last-line-regexp)
-                               (not (get-text-property
-                                     (point) 'agent-shell-markdown-frozen)))
-                          (looking-at-p
-                           agent-shell-markdown--header-last-line-regexp)))
-                    ;; A table row whose newline never arrived, either
-                    ;; a whole raw row or the rest of a rendered one.
-                    (save-excursion
-                      (goto-char (point-max))
-                      (beginning-of-line)
-                      (or (looking-at-p agent-shell-markdown--table-line-regexp)
-                          (and (get-text-property
-                                (point) 'agent-shell-markdown-table-source)
-                               (not (get-text-property
-                                     (1- (point-max))
-                                     'agent-shell-markdown-table-source))))))
-            (agent-shell--render-markdown-body :complete t))))))
+          (agent-shell--render-held-back-markup regexp)))))
   ;; Rendering can resize text above the prompt, shifting any unsubmitted
   ;; input away from the undo entries recorded for it.
   (when (agent-shell--live-input-prompt-p comint-last-prompt)
     (agent-shell--reset-undo-history)))
+
+(defun agent-shell--render-held-back-markup (&optional image-regexp)
+  "Render the narrowed fragment body as complete if it holds back markup.
+
+A body is re-rendered when it holds raw image markup or ends in a raw
+list item, table row, blockquote line or header (see
+`agent-shell--render-deferred-markup').  Other bodies are left
+untouched.  IMAGE-REGEXP, when given, is the image markup regexp, so a
+buffer-wide pass builds it once rather than per body."
+  (let ((regexp (or image-regexp
+                    (agent-shell-markdown--link-markup-regexp :as-image? t))))
+    (when (or (save-excursion
+                (goto-char (point-min))
+                (re-search-forward regexp nil t))
+              ;; A list item whose newline never arrived.
+              (save-excursion
+                (goto-char (point-max))
+                (beginning-of-line)
+                (and (looking-at
+                      agent-shell-markdown--list-item-last-line-regexp)
+                     (not (get-text-property
+                           (point) 'agent-shell-markdown-list-rendered))
+                     (not (agent-shell-markdown--rendered-list-marker-p
+                           (match-beginning 2) (match-end 2)))))
+              ;; A blockquote line or header whose newline never
+              ;; arrived.  A rendered header has lost its `#'s.
+              (save-excursion
+                (goto-char (point-max))
+                (beginning-of-line)
+                (or (and (looking-at-p
+                          agent-shell-markdown--blockquote-last-line-regexp)
+                         (not (get-text-property
+                               (point) 'agent-shell-markdown-frozen)))
+                    (looking-at-p
+                     agent-shell-markdown--header-last-line-regexp)))
+              ;; A table row whose newline never arrived, either
+              ;; a whole raw row or the rest of a rendered one.
+              (save-excursion
+                (goto-char (point-max))
+                (beginning-of-line)
+                (or (looking-at-p agent-shell-markdown--table-line-regexp)
+                    (and (get-text-property
+                          (point) 'agent-shell-markdown-table-source)
+                         (not (get-text-property
+                               (1- (point-max))
+                               'agent-shell-markdown-table-source))))))
+      (agent-shell--render-markdown-body :complete t))))
+
+(defun agent-shell--settle-open-message (state &optional block-id)
+  "Render the markup STATE's open message held back, unless it is BLOCK-ID.
+
+The open message is the dispatching session's last streamed agent
+message.  Streaming holds back markup ending it (a list item on the
+last line, say) until more of it arrives.  Once the session moves on
+to a thought, a tool call, a plan or another message, none will, yet
+the turn may run on long after: render that markup now rather than at
+the turn's end (see `agent-shell--render-deferred-markup').
+
+Renders where the message did: a native subagent's own buffer, or
+the shell and its viewport."
+  (when-let* ((open (map-elt (agent-shell--activity-group-session-state state)
+                             :open-message))
+              ((not (equal (map-elt open :block-id) block-id)))
+              (qualified-id (format "%s-%s"
+                                    (map-elt open :namespace-id)
+                                    (map-elt open :block-id))))
+    (agent-shell--activity-group-set-session-fields state (cons :open-message nil))
+    ;; Its last chunks may still be batched.  Flush only those: a batch
+    ;; for whatever superseded it waits for its own turn.
+    (when (equal (map-elt (map-elt state :stream-render-pending) :block-id)
+                 (map-elt open :block-id))
+      (agent-shell--flush-stream-render state))
+    (dolist (buffer (if-let* ((session-key (agent-shell--activity-group-session-key))
+                              ((not (eq session-key :root))))
+                        (list (agent-shell-subagents--buffer
+                               :state state :session-id session-key))
+                      (list (map-elt state :buffer)
+                            (when-let* ((shell-buffer (map-elt state :buffer))
+                                        ((buffer-live-p shell-buffer))
+                                        (viewport-buffer (agent-shell-viewport--buffer
+                                                          :shell-buffer shell-buffer
+                                                          :existing-only t))
+                                        ((with-current-buffer viewport-buffer
+                                           (derived-mode-p 'agent-shell-viewport-view-mode))))
+                              viewport-buffer))))
+      (when (buffer-live-p buffer)
+        (with-current-buffer buffer
+          (save-excursion
+            (goto-char (point-max))
+            (when-let* ((block
+                         ;; The message was just streamed into, so its
+                         ;; block is normally cached; a search walks every
+                         ;; interval its chunks left (issue #757).
+                         (if-let* ((cached (agent-shell-ui--cached-block qualified-id)))
+                             (cons (marker-position (map-elt cached :start))
+                                   (marker-position (map-elt cached :end)))
+                           (when-let* ((match (text-property-search-backward
+                                               'agent-shell-ui-state qualified-id
+                                               (lambda (id ui-state)
+                                                 (equal (map-elt ui-state :qualified-id)
+                                                        id)))))
+                             (cons (prop-match-beginning match)
+                                   (prop-match-end match)))))
+                        (body (agent-shell-ui--body-range (car block) (cdr block))))
+              (save-restriction
+                (narrow-to-region (map-elt body :start) (map-elt body :end))
+                (let ((inhibit-read-only t)
+                      (buffer-undo-list t))
+                  (agent-shell--render-held-back-markup)))
+              ;; Rendering can resize text above the prompt, shifting any
+              ;; unsubmitted input away from the undo entries recorded for it.
+              (when (agent-shell--live-input-prompt-p comint-last-prompt)
+                (agent-shell--reset-undo-history)))))))))
 
 (cl-defun agent-shell--render-markdown-body (&key (render-images t) complete)
   "Render the narrowed body region as markdown, keeping its tail hidden.
@@ -824,6 +903,14 @@ Only appears when a session is active."
   :type 'boolean
   :group 'agent-shell)
 
+(defcustom agent-shell-show-session-model nil
+  "Non-nil to display each session's model in session selection.
+
+Only agents that report a per-session model (such as claude-agent-acp
+with its session index) populate this column."
+  :type 'boolean
+  :group 'agent-shell)
+
 (defcustom agent-shell-show-welcome-message t
   "Non-nil to show welcome message."
   :type 'boolean
@@ -982,6 +1069,8 @@ this to `fixed' buffer-locally, so its name sticks."
                                               default-config-options
                                               session-meta
                                               system-prompt
+                                              initialize-meta
+                                              client-capabilities
                                               mcp-servers
                                               notification-adapter
                                               notification-handler
@@ -1027,6 +1116,14 @@ Keyword arguments:
   `session/resume', and `session/fork').
 - SYSTEM-PROMPT: Optional string appended to the agent's default system
   prompt, taking precedence over the global `agent-shell-system-prompt'.
+- INITIALIZE-META: Optional alist of agent-specific metadata sent as `_meta'
+  with the `initialize' request.  This is where a vendor extension is
+  advertised, so the shared handshake does not accrete a union of every
+  vendor's keys and send them to every agent.
+- CLIENT-CAPABILITIES: Optional alist added to the `initialize' request's
+  `clientCapabilities', for capabilities only some agents answer in a
+  form this client renders.  For example, \\='((subagents . ())) asks
+  for the subagents RFD, which codex-acp answers with AIR's older draft.
 - MCP-SERVERS: Optional list of MCP servers for this agent, taking
   precedence over the global `agent-shell-mcp-servers'.  Same shape as
   that variable.
@@ -1058,6 +1155,8 @@ Returns an alist with all specified values."
     (:default-config-options . ,default-config-options)         ;; function
     (:session-meta . ,session-meta)
     (:system-prompt . ,system-prompt)
+    (:initialize-meta . ,initialize-meta)
+    (:client-capabilities . ,client-capabilities)
     (:mcp-servers . ,mcp-servers)
     (:notification-adapter . ,notification-adapter)            ;; function
     (:notification-handler . ,notification-handler)            ;; function
@@ -1337,6 +1436,18 @@ strategy to operate on only a subset of the agent's sessions."
   :set (lambda (symbol value)
          (agent-shell--validate-session-list-page-limit value)
          (set-default symbol value))
+  :group 'agent-shell)
+
+(defcustom agent-shell-session-list-include-worktrees nil
+  "Non-nil to also list sessions from the repository's other worktrees.
+
+When non-nil, listing sessions for a directory also returns the sessions
+of the same subdirectory in every other existing worktree of its
+repository.
+
+Applies only to agents that advertise the AIR session index
+\(claude-agent-acp); other agents always list the directory alone."
+  :type 'boolean
   :group 'agent-shell)
 
 (defcustom agent-shell-session-choices-function nil
@@ -1619,14 +1730,25 @@ through to `acp-make-client')."
                              (cons :title nil)))
         (cons :config-options nil)
         (cons :last-entry-type nil)
-        (cons :last-agent-message-id nil)
+        (cons :last-agent-message-ids nil)
+        (cons :last-agent-message-block-ids nil)
         (cons :chunked-group-count 0)
         (cons :activity-group-count 0)
+        (cons :activity-group-latest-id nil)
+        ;; Keep the root entry record from the start.  A root message may be
+        ;; the first rendered item, before any activity group exists; falling
+        ;; back to the shared transcript entry type there would mistake a
+        ;; preceding subagent message for the root's own continuation.
+        (cons :activity-group-sessions
+              '((:root (:group-count . 0)
+                       (:last-entry-type . nil)
+                       (:activity-entry-type . nil))))
         (cons :activity-thoughts nil)
         (cons :expanded-activity-group nil)
         (cons :request-count 0)
         (cons :last-activity-time nil)
         (cons :tool-calls nil)
+        (cons :compaction-summaries nil)
         (cons :elicitations nil)
         (cons :available-commands nil)
         (cons :available-modes nil)
@@ -1636,12 +1758,16 @@ through to `acp-make-client')."
         (cons :supports-session-fork nil)
         (cons :supports-session-set-title nil)
         (cons :supports-system-prompt nil)
+        (cons :supports-fork-point nil)
+        (cons :supports-session-index nil)
+        (cons :supports-session-batch-get nil)
         (cons :supports-steering nil)
         (cons :resume-session-id nil)
         (cons :failure nil)
         (cons :status nil)
         (cons :base-buffer-name nil)
         (cons :fork-session-id nil)
+        (cons :fork-message-id nil)
         (cons :pending-restore nil)
         (cons :prompt-capabilities nil)
         (cons :event-subscriptions nil)
@@ -1650,11 +1776,17 @@ through to `acp-make-client')."
         (cons :stream-render-timer nil)
         (cons :sleep-token nil)
         (cons :out-of-turn-timer nil)
+        (cons :agent-state nil)
         (cons :active-requests nil)
         (cons :prompt-queue-paused nil)
         (cons :steers-in-flight 0)
         (cons :steer-settles-to nil)
         (cons :pending-prompts nil)
+        (cons :native-subagents nil)
+        (cons :unknown-sessions nil)
+        (cons :async-tasks nil)
+        (cons :session-archived nil)
+        (cons :plan-signals nil)
         (cons :usage (list (cons :total-tokens 0)
                            (cons :input-tokens 0)
                            (cons :output-tokens 0)
@@ -1664,7 +1796,9 @@ through to `acp-make-client')."
                            (cons :context-used 0)
                            (cons :context-size 0)
                            (cons :cost-amount 0.0)
-                           (cons :cost-currency nil)))))
+                           (cons :cost-currency nil)
+                           (cons :rate-limits nil)
+                           (cons :model-usage nil)))))
 
 (defun agent-shell--ensure-state-key (state key)
   "Make sure STATE carries KEY, adding it with a nil value when it does not.
@@ -1793,6 +1927,7 @@ per-start aliasing is disabled (see the `:alias-commands nil' call in
   (unless (or (map-nested-elt agent-shell--state '(:session :id))
               (eq agent-shell-session-strategy 'new-deferred))
     (user-error "Starting agent, please wait"))
+  (agent-shell--ensure-session-not-archived)
   (if (agent-shell--prompt-submittable-p)
       (shell-maker-submit)
     (if-let* ((prompt (agent-shell--prompt-input)))
@@ -2189,29 +2324,18 @@ Works from both shell and viewport buffers."
       (user-error "No active session to reload"))
     (agent-shell-restart :session-id session-id)))
 
-;;;###autoload
-(defun agent-shell-fork ()
-  "Fork the current session into a new shell.
-
-Creates a new shell that forks the current session's conversation,
-leaving the original shell intact.  The new shell shares conversation
-history with the original but diverges from this point forward.
-
-Works from both shell and viewport buffers."
-  (declare (modes agent-shell-mode
-                  agent-shell-viewport-view-mode
-                  agent-shell-viewport-edit-mode))
-  (interactive)
-  (let* ((from-viewport (or (derived-mode-p 'agent-shell-viewport-view-mode)
-                            (derived-mode-p 'agent-shell-viewport-edit-mode)))
-         (shell-buffer (or (agent-shell--current-shell)
-                           (user-error "Not in a shell or viewport buffer")))
-         (session-id (map-nested-elt (buffer-local-value 'agent-shell--state shell-buffer)
-                                     '(:session :id)))
-         (supports-fork (map-elt (buffer-local-value 'agent-shell--state shell-buffer)
-                                 :supports-session-fork))
-         (config (map-elt (buffer-local-value 'agent-shell--state shell-buffer)
-                          :agent-config)))
+(cl-defun agent-shell--fork-shell-buffer (&key shell-buffer message-id from-viewport)
+  "Start a new shell forking SHELL-BUFFER's session.
+MESSAGE-ID, when given, forks up to that message instead of the
+session's latest turn (see `agent-shell--fork-message-meta').
+FROM-VIEWPORT controls whether the new buffer is shown via the
+viewport or as a plain shell buffer.  Returns the new shell buffer."
+  (let ((session-id (map-nested-elt (buffer-local-value 'agent-shell--state shell-buffer)
+                                    '(:session :id)))
+        (supports-fork (map-elt (buffer-local-value 'agent-shell--state shell-buffer)
+                                :supports-session-fork))
+        (config (map-elt (buffer-local-value 'agent-shell--state shell-buffer)
+                         :agent-config)))
     (unless session-id
       (user-error "No active session to fork"))
     (unless supports-fork
@@ -2221,12 +2345,120 @@ Works from both shell and viewport buffers."
                              :launch-cookie (agent-shell-launch-cookie shell-buffer)
                              :session-strategy 'new
                              :fork-session-id session-id
+                             :fork-message-id message-id
                              :new-session t
                              :no-focus t)))
       (if (or from-viewport agent-shell-prefer-viewport-interaction)
           (agent-shell-viewport--show-buffer
            :shell-buffer new-shell-buffer)
-        (agent-shell--display-buffer new-shell-buffer)))))
+        (agent-shell--display-buffer new-shell-buffer))
+      new-shell-buffer)))
+
+;;;###autoload
+(defun agent-shell-fork ()
+  "Fork the current session into a new shell.
+
+Creates a new shell that forks the current session's conversation,
+leaving the original shell intact.  The new shell shares conversation
+history with the original but diverges from this point forward.
+
+Works from both shell and viewport buffers.  To fork up to a specific
+past message instead of the latest turn, use `agent-shell-fork-at-point'."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode
+                  agent-shell-viewport-edit-mode))
+  (interactive)
+  (let* ((from-viewport (or (derived-mode-p 'agent-shell-viewport-view-mode)
+                            (derived-mode-p 'agent-shell-viewport-edit-mode)))
+         (shell-buffer (or (agent-shell--current-shell)
+                           (user-error "Not in a shell or viewport buffer"))))
+    (agent-shell--fork-shell-buffer :shell-buffer shell-buffer :from-viewport from-viewport)))
+
+(defun agent-shell--stamp-message-id (block-start block-end message-id)
+  "Mark BLOCK-START to BLOCK-END as belonging to MESSAGE-ID.
+
+Only the part not carrying it yet.  A streamed message re-renders its
+block on every chunk and the block grows by a chunk each time, so
+stamping the whole of it re-walks every text-property interval accrued so
+far -- the per-chunk O(chunks so far) cost `agent-shell-ui.el' keeps a
+block cache to avoid (issue #757).  The stamped run always reached the
+previous block end, so searching back from the new one finds the boundary
+within the tail instead of crossing the block.
+
+A body only ever grows at the end, but a label rewrite (a subagent tag
+arriving, say) replaces text at the head, which that search would walk
+straight past.  An unstamped first char is what says so, and costs one
+property read to check.
+
+Rendered output carries `read-only t' from
+`agent-shell-ui--insert-fragment', so writing over it needs
+`inhibit-read-only' the same way the render calls do; without it this
+signals `text-read-only' and aborts the notification mid-way."
+  (let* ((stamped-head (equal (get-text-property block-start
+                                                 'agent-shell-message-id)
+                              message-id))
+         (from (if stamped-head
+                   (or (previous-single-property-change
+                        block-end 'agent-shell-message-id nil block-start)
+                       block-start)
+                 block-start))
+         (inhibit-read-only t))
+    (when (< from block-end)
+      (put-text-property from block-end 'agent-shell-message-id message-id))))
+
+(defun agent-shell--message-id-at-point ()
+  "Return the ACP `messageId' of the agent message fragment at point, or nil.
+Set by `agent-shell--update-fragment' via its MESSAGE-ID keyword; nil
+when point isn't on or after a rendered agent message, or the agent
+omitted the optional `messageId' on it.
+
+Falls back to the nearest preceding stamped message when point itself
+carries no stamp -- end of buffer and the blank-line padding
+`agent-shell-ui.el' inserts after a block both land here, the same gap
+`agent-shell-ui--previous-visible-navigatable' walks back across."
+  (or (get-text-property (point) 'agent-shell-message-id)
+      (save-excursion
+        (when-let* ((match (text-property-search-backward
+                            'agent-shell-message-id nil
+                            (lambda (_old new) new))))
+          (prop-match-value match)))))
+
+;;;###autoload
+(defun agent-shell-fork-at-point ()
+  "Fork the current session up to the agent message at point.
+
+Like `agent-shell-fork', but the new session's history stops right
+after the message at point instead of the session's latest turn.
+
+Signals a `user-error' when the agent never advertised claude-agent-acp's
+AIR extension, which is what carries the fork point.  Such an agent would
+ignore it and fork the latest turn, handing back a session that still
+remembers everything you meant to leave behind -- and saying so only
+turns up turns later.  Use `agent-shell-fork' when the latest turn is
+what you want.
+
+Point must be on a rendered agent message.  Works from both shell and
+viewport buffers: `agent-shell--update-fragment' stamps the ACP
+`messageId' on both copies of a message it renders."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode))
+  (interactive)
+  (let* ((from-viewport (derived-mode-p 'agent-shell-viewport-view-mode))
+         (shell-buffer (or (agent-shell--current-shell)
+                           (user-error "Not in a shell or viewport buffer"))))
+    ;; Checked before point: an agent that never advertised the extension
+    ;; fails here regardless of point, and that is the more useful thing to
+    ;; tell the user -- "cannot fork from a specific message" over "no
+    ;; message at point" says why, not just what.
+    (unless (map-elt (buffer-local-value 'agent-shell--state shell-buffer)
+                     :supports-fork-point)
+      (user-error "This agent cannot fork from a specific message"))
+    (let ((message-id (or (agent-shell--message-id-at-point)
+                          (user-error "No agent message at point to fork from"))))
+      (agent-shell--fork-shell-buffer
+       :shell-buffer shell-buffer
+       :message-id message-id
+       :from-viewport from-viewport))))
 
 (defun agent-shell-rename-session ()
   "Rename the current session, prompting for its new title.
@@ -3421,6 +3653,10 @@ Flow:
                (not (eq agent-shell-session-strategy 'new-deferred))
                (not (map-nested-elt (agent-shell--state) '(:session :id))))
       (user-error "Starting agent, please wait"))
+    ;; A new turn starts here.  Streamed text still batched belongs to the
+    ;; turn before it: render it before the request count moves on and
+    ;; before the prompt, out-of-turn text included, renders anything else.
+    (agent-shell--flush-stream-render (agent-shell--state))
     (map-put! (agent-shell--state) :request-count
               ;; TODO: Make public in shell-maker.
               (shell-maker--current-request-id))
@@ -3619,6 +3855,37 @@ they carry no `text'."
                                  (agent-shell--tool-call-content-items content)))
              "\n\n"))
 
+(defun agent-shell--tool-call-session-links (content)
+  "Return links opening the subagents named in tool call CONTENT, or nil.
+
+claude-agent-acp appends a `session' item naming the child a TaskStop
+or SendMessage acted on, to the call's report and to every update that
+replaces its content.  Each link names the child as the current shell's
+state knows it, falling back to its session id.  Kept apart from the
+call's output so a link alone doesn't count as output."
+  (when-let* ((state agent-shell--state)
+              (session-ids (delete-dups
+                            (delq nil
+                                  (mapcar (lambda (item)
+                                            (when (equal (map-elt item 'type) "session")
+                                              (map-elt item 'sessionId)))
+                                          (agent-shell--tool-call-content-items content))))))
+    (mapconcat
+     (lambda (session-id)
+       (agent-shell--make-button
+        :text (format "→ %s"
+                      (or (map-elt (agent-shell--native-subagent state session-id) :name)
+                          session-id))
+        :help "Open this subagent's buffer"
+        :kind 'subagent-session
+        :boxed nil
+        :properties (list 'font-lock-face 'agent-shell-link 'face 'agent-shell-link)
+        :action (lambda ()
+                  (interactive)
+                  (agent-shell-subagents-display state session-id))))
+     session-ids
+     "\n")))
+
 (defun agent-shell--format-console-block (text &optional lang)
   "Return TEXT fenced as a code block tagged LANG, or nil when TEXT is empty.
 
@@ -3665,9 +3932,13 @@ sent separately."
          (command-block (agent-shell--format-console-block saved-command))
          (tool-call-kind (map-elt tool-call :kind))
          (saved-input (map-elt tool-call :raw-input))
+         ;; A questionnaire's input is the questions themselves, which
+         ;; the tool call's own `content' already spells out in prose,
+         ;; so dumping it as JSON only repeats it.
          (input-block (when (and (member tool-call-kind '(nil "other"))
                                  saved-input
-                                 (not saved-command))
+                                 (not saved-command)
+                                 (not (agent-shell-elicitation--questionnaire-p saved-input)))
                         (agent-shell--format-tool-call-input saved-input)))
          (content-text (agent-shell--tool-call-content-text (map-elt tool-call :content)))
          ;; Agents like pi-acp normalize `_meta.terminal_output' into
@@ -3706,7 +3977,8 @@ sent separately."
                 (agent-shell--join-non-empty-sections
                  (or command-block input-block)
                  terminal-output-block
-                 body-text))))
+                 body-text
+                 (agent-shell--tool-call-session-links (map-elt tool-call :content))))))
     (unless (string-empty-p body)
       body)))
 
@@ -3721,6 +3993,27 @@ Bound by `agent-shell--on-notification' while dispatching a
 `agent-shell--update-fragment' lands its content above the fresh
 prompt instead of inside the user's input region.")
 
+(defvar agent-shell--subagent-group nil
+  "The native subagent session being dispatched, or nil for the root.
+The value is (SUBAGENT-SESSION-ID . ENTRY), ENTRY being what
+`agent-shell--native-subagent' returns.
+
+Bound by `agent-shell--on-notification' when a `session/update'
+notification's `sessionId' names a registered native subagent rather
+than the root session, and by `agent-shell--on-request' for that
+subagent's permission requests.  `agent-shell--update-fragment' then
+renders into the subagent's own buffer instead of the shell.  A
+subagent's tool calls and messages carry no other marker of which
+session they belong to (see native-subagents.ts's `route' in
+claude-agent-acp).")
+
+(defconst agent-shell--native-subagent-terminal-states
+  '("completed" "failed" "cancelled" "disconnected")
+  "Subagent states after which no further content arrives.
+Reaching one records the subagent's end in its row and transcripts and
+releases its tool calls (see `agent-shell--retire-subagent').  Mirrors
+claude-agent-acp's `SubagentState'.")
+
 (defun agent-shell--session-bound-notification-p (acp-notification)
   "Return non-nil if ACP-NOTIFICATION reports session request progress.
 
@@ -3732,7 +4025,12 @@ may also arrive out of turn (e.g. background tasks streaming after
        (member (map-nested-elt acp-notification '(params update sessionUpdate))
                '("tool_call" "tool_call_update"
                  "agent_thought_chunk" "agent_message_chunk"
-                 "user_message_chunk" "plan"))))
+                 "user_message_chunk" "plan"
+                 "subagent_update" "session_message"
+                 "async_task_spawned" "async_task_progress" "async_task_state_update"
+                 ;; claude-agent-acp also compacts an idle session on its
+                 ;; own, with no request in flight.
+                 "compaction_update" "compaction_summary_chunk"))))
 
 (defvar agent-shell--out-of-turn-idle-seconds 2.0
   "Quiet period, in seconds, before the out-of-turn activity indicator clears.
@@ -3756,6 +4054,9 @@ render that markup now, in the shell and its viewport."
     (when-let* ((shell-buffer (map-elt state :buffer))
                 ((buffer-live-p shell-buffer)))
       (with-current-buffer shell-buffer
+        ;; The burst's last chunks may still be batched; render them so
+        ;; the pass below sees them.
+        (agent-shell--flush-stream-render state)
         (agent-shell--render-deferred-markup))
       (when-let* ((viewport-buffer (agent-shell-viewport--buffer
                                     :shell-buffer shell-buffer
@@ -3868,19 +4169,131 @@ rendered entry between them (e.g. a streamed message) starts a fresh one.
 A permission request is part of a tool call's own flow (its dialog is
 transient, deleted on completion), so it must not break the run.")
 
+(defun agent-shell--activity-group-session-key ()
+  "Return the key for the session currently dispatching activity.
+
+The root session uses the `:root' sentinel.  Native subagent notifications
+bind `agent-shell--subagent-group' around dispatch, so their ACP session ID
+becomes the key used to namespace their activity groups."
+  (or (car-safe agent-shell--subagent-group) :root))
+
+(defun agent-shell--activity-group-session-state (state)
+  "Return the activity run state for the currently dispatching session.
+Return nil when STATE has no record for that session yet."
+  (alist-get (agent-shell--activity-group-session-key)
+             (map-elt state :activity-group-sessions)
+             nil nil #'equal))
+
+(defun agent-shell--activity-group-session-entry-type (state)
+  "Return the last rendered entry type for STATE's current session.
+
+Legacy states and direct helper tests may have no per-session record or may
+have a record without an entry type.  The root falls back to STATE's old
+shared value in those cases; a new subagent starts with no preceding entry."
+  (let ((session-state (agent-shell--activity-group-session-state state)))
+    (if (assq :last-entry-type session-state)
+        (map-elt session-state :last-entry-type)
+      (when (eq (agent-shell--activity-group-session-key) :root)
+        (map-elt state :last-entry-type)))))
+
+(defun agent-shell--activity-group-set-session-fields (state &rest fields)
+  "Set activity FIELDS for STATE's currently dispatching session.
+
+FIELDS is a list of alist pairs.  The session record is copied before its
+fields change, then replaced in STATE's `:activity-group-sessions' alist so
+old live states can be extended in place."
+  (agent-shell--ensure-state-key state :activity-group-sessions)
+  (let* ((session-key (agent-shell--activity-group-session-key))
+         (sessions (map-elt state :activity-group-sessions))
+         (entry (assoc session-key sessions))
+         (session-state (copy-alist (cdr entry))))
+    (dolist (field fields)
+      (if (assq (car field) session-state)
+          (map-put! session-state (car field) (cdr field))
+        (push field session-state)))
+    (map-put! state :activity-group-sessions
+              (cons (cons session-key session-state)
+                    (assoc-delete-all session-key sessions))))
+  state)
+
+(defun agent-shell--activity-group-note-entry-type (state entry-type &optional whitespace-message)
+  "Record ENTRY-TYPE as STATE's latest rendered entry.
+
+The shared `:last-entry-type' remains available to transcript logic.  The
+parallel session record drives activity grouping, so interleaved root and
+subagent notifications do not change one another's run boundary.
+WHITESPACE-MESSAGE preserves the activity boundary while still recording
+an empty or whitespace-only message for streamed message continuation."
+  (let* ((session-state (agent-shell--activity-group-session-state state))
+         (activity-entry-type
+          (if whitespace-message
+              (if (assq :activity-entry-type session-state)
+                  (map-elt session-state :activity-entry-type)
+                (agent-shell--activity-group-session-entry-type state))
+            entry-type)))
+    (map-put! state :last-entry-type entry-type)
+    (agent-shell--activity-group-set-session-fields
+     state (cons :last-entry-type entry-type)
+     (cons :activity-entry-type activity-entry-type))
+    ;; The session moved on from its message.  Entries that may interleave
+    ;; with a message still streaming (a subagent's update, a late tool call
+    ;; update) don't count.
+    (when (member entry-type '("agent_thought_chunk" "tool_call" "plan"))
+      (agent-shell--settle-open-message state))))
+
 (defun agent-shell--activity-group-current-id (state)
   "Return the current activity group id for STATE, advancing on a new run.
 
-Advances STATE's `:activity-group-count' unless `:last-entry-type' keeps
-the run open (see `agent-shell--activity-group-run-entry-types'),
-mirroring the `:chunked-group-count' pattern used for message/thought
-chunks.  Shared by tool-call and thought rendering so both land in the
-same group."
-  (unless (member (map-elt state :last-entry-type)
-                  agent-shell--activity-group-run-entry-types)
-    (map-put! state :activity-group-count
-              (1+ (or (map-elt state :activity-group-count) 0))))
-  (agent-shell--activity-group-latest-id state))
+Advances the current session's group count and records a new current group
+unless its last entry keeps the run open (see
+`agent-shell--activity-group-run-entry-types').  Root IDs retain their
+short `activity-N' form.  The latest id is tracked separately for
+folding, while the legacy root `:activity-group-count' mirrors the root
+sequence.  Shared by tool-call and thought rendering so both land in the
+same group.
+
+A native subagent has no runs of its own: everything it does is filed
+under its row, which is its group for as long as it lives (see
+`agent-shell--subagent-row').  Its buffer holds nothing but its own
+work, so runs there would only repeat what the row summarizes."
+  (if-let* ((row (agent-shell--subagent-row state)))
+      (map-elt row :block-id)
+    (agent-shell--activity-group-advance state)))
+
+(defun agent-shell--activity-group-advance (state)
+  "Return the root session's current activity group id in STATE.
+
+Advances the run counter at a turn boundary or when the last entry no longer
+keeps the run open.  Only the root reaches here: a subagent's content is
+claimed by its row before this is called (see
+`agent-shell--activity-group-current-id').  The
+per-session record is still read and written, because the root's run
+boundary must not move when a subagent renders between two of its
+entries."
+  (let* ((session-state (agent-shell--activity-group-session-state state))
+         (last-entry-type (if (assq :activity-entry-type session-state)
+                              (map-elt session-state :activity-entry-type)
+                            (agent-shell--activity-group-session-entry-type state)))
+         (group-id (map-elt session-state :group-id))
+         (turn-key (list (map-elt state :request-count)
+                         (and (agent-shell--active-requests-p state) t)))
+         (group-count (or (map-elt session-state :group-count)
+                          (map-elt state :activity-group-count)
+                          0)))
+    (if (and group-id
+             (equal turn-key (map-elt session-state :turn-key))
+             (member last-entry-type agent-shell--activity-group-run-entry-types))
+        group-id
+      (let* ((new-group-count (1+ group-count))
+             (new-group-id (format "activity-%s" new-group-count)))
+        (agent-shell--ensure-state-key state :activity-group-latest-id)
+        (map-put! state :activity-group-latest-id new-group-id)
+        (map-put! state :activity-group-count new-group-count)
+        (agent-shell--activity-group-set-session-fields
+         state (cons :group-count new-group-count)
+         (cons :turn-key turn-key)
+         (cons :group-id new-group-id))
+        new-group-id))))
 
 (defun agent-shell--activity-group-latest-id (state)
   "Return the id of the most recently started activity group in STATE.
@@ -3891,7 +4304,8 @@ the agent's current run or an earlier one taking a late update.
 
   (agent-shell--activity-group-latest-id \\='((:activity-group-count . 2)))
   ;; => \"activity-2\""
-  (format "activity-%s" (map-elt state :activity-group-count)))
+  (or (map-elt state :activity-group-latest-id)
+      (format "activity-%s" (map-elt state :activity-group-count))))
 
 (defun agent-shell--activity-group-id (state tool-call-id)
   "Return TOOL-CALL-ID's activity group-id in STATE, assigning it on first sight.
@@ -3899,14 +4313,34 @@ the agent's current run or an earlier one taking a late update.
 The assignment is stored on the tool call and reused by later updates, so
 a completion arriving after an interleaving message keeps its original
 group.  The run counter is shared with thoughts via
-`agent-shell--activity-group-current-id'."
+`agent-shell--activity-group-current-id'.  The current group and sequence
+are kept per dispatching session, while root IDs retain their old shape."
   (or (map-nested-elt state `(:tool-calls ,tool-call-id :group-id))
       (let ((group-id (agent-shell--activity-group-current-id state)))
         (agent-shell--save-tool-call state tool-call-id (list (cons :group-id group-id)))
         group-id)))
 
+(defun agent-shell--tool-call-display-status (tool-call)
+  "Return the status to show for TOOL-CALL.
+
+A tool call that failed without running shows why: claude-agent-acp
+sends `_meta.claudeCode.nonExecutionKind' with such a failure.
+\"interrupted\" and \"cancelled\" (its run was stopped) show as
+\"interrupted\"; any other kind, such as \"user-rejected\" or
+\"permission-rule\", means the call was refused and shows as
+\"rejected\".  Every other tool call shows its own `:status'.
+
+  (agent-shell--tool-call-display-status
+   \='((:status . \"failed\") (:non-execution-kind . \"user-rejected\")))
+  ;; => \"rejected\""
+  (let ((status (map-elt tool-call :status))
+        (kind (map-elt tool-call :non-execution-kind)))
+    (cond ((not (and kind (equal status "failed"))) status)
+          ((member kind '("interrupted" "cancelled")) "interrupted")
+          (t "rejected"))))
+
 (defconst agent-shell--tool-call-status-precedence
-  '("failed" "in_progress" "pending" "completed")
+  '("failed" "rejected" "interrupted" "in_progress" "pending" "completed")
   "Tool-call statuses from most to least severe, for group aggregation.
 A group header shows `completed' only when every member completed;
 otherwise the worst present status surfaces (one failure shows `failed').")
@@ -3921,7 +4355,7 @@ otherwise the worst present status surfaces (one failure shows `failed').")
   ;; => (\"completed\" \"failed\")"
   (seq-keep (lambda (pair)
               (when (equal (map-elt (cdr pair) :group-id) group-id)
-                (map-elt (cdr pair) :status)))
+                (agent-shell--tool-call-display-status (cdr pair))))
             (map-elt state :tool-calls)))
 
 (defun agent-shell--activity-group-status-glyph (status)
@@ -4291,21 +4725,51 @@ Clears STATE's `:expanded-activity-group'."
 
 (cl-defun agent-shell--render-tool-call-fragment (&key state tool-call-id)
   "Render tool call TOOL-CALL-ID from STATE using the saved tool-call data."
-  (let* ((tool-call-labels (agent-shell-make-tool-call-label state tool-call-id))
+  (let* ((tool-call-labels (agent-shell--backgrounded-tool-call-labels
+                            state tool-call-id
+                            (agent-shell-make-tool-call-label state tool-call-id)))
          (tool-call (map-nested-elt state `(:tool-calls ,tool-call-id)))
+         (row (agent-shell--subagent-row state))
+         ;; Read before `agent-shell--activity-group-id' files it.
+         (new-p (not (map-elt tool-call :group-id)))
          (group-id (agent-shell--activity-group-id state tool-call-id)))
+    ;; A newly started tool call is what the subagent is doing now.  An
+    ;; earlier one completing is not, so it takes nothing back.  Its row
+    ;; is relabelled below either way.
+    (when (and row new-p)
+      (agent-shell--note-subagent-activity
+       state `((:kind . tool) (:id . ,tool-call-id) (:block-id . ,tool-call-id))))
+    ;; A subagent's tool calls are filed under its row, but render flat in
+    ;; its own buffer, which holds nothing else.
     (agent-shell--update-fragment
      :state state
+     ;; Pinned for a call whose command went to the background: its
+     ;; task's end can redraw it from a later turn.
+     :namespace-id (map-elt tool-call :namespace-id)
      :block-id tool-call-id
      :label-left (map-elt tool-call-labels :status)
      :label-right (map-elt tool-call-labels :title)
-     :group-id group-id
+     :group-id (unless row group-id)
      :group-label agent-shell--activity-group-label
      :group-expanded (agent-shell--activity-group-initial-expanded-p)
-     :body (agent-shell--tool-call-body tool-call)
+     ;; A form is showing these questions interactively just below, so
+     ;; repeating them here would ask twice.
+     :body (if (agent-shell-elicitation--pending-for-tool-call-p
+                :state state :tool-call-id tool-call-id)
+               ""
+             (agent-shell--tool-call-body tool-call))
      :expanded agent-shell-tool-use-expand-by-default)
-    (agent-shell--refresh-activity-group-header state group-id)
-    (agent-shell--sync-activity-group-fold :state state :group-id group-id)))
+    (cond
+     (row (agent-shell--refresh-subagent-row state row))
+     ;; A backgrounded call redrawn from a later turn: the rest of its
+     ;; group was forgotten when that turn ended, so a header rebuilt
+     ;; now would count this call alone.
+     ((and (map-elt tool-call :namespace-id)
+           (not (equal (map-elt tool-call :namespace-id)
+                       (map-elt state :request-count)))))
+     (t
+      (agent-shell--refresh-activity-group-header state group-id)
+      (agent-shell--sync-activity-group-fold :state state :group-id group-id)))))
 
 (cl-defun agent-shell--on-notification (&key state acp-notification)
   "Handle incoming ACP-NOTIFICATION using STATE."
@@ -4318,12 +4782,142 @@ Clears STATE's `:expanded-activity-group'."
   ;; `agent_message_chunk' branch also labels it.  Session-level
   ;; updates (usage_update, session_info_update, etc.) are legitimate
   ;; any time and unaffected.
-  (let ((agent-shell--render-above-prompt
-         (and (not (agent-shell--active-requests-p state))
-              (agent-shell--session-bound-notification-p acp-notification))))
+  (let* ((agent-shell--render-above-prompt
+          (and (not (agent-shell--active-requests-p state))
+               (agent-shell--session-bound-notification-p acp-notification)))
+         (agent-shell--subagent-group
+          (agent-shell--notification-subagent-group state acp-notification))
+         ;; A subagent's content goes to its own transcript, so every
+         ;; writer below lands there without knowing which session it
+         ;; serves.
+         (agent-shell--transcript-file
+          (if agent-shell--subagent-group
+              (map-elt (cdr agent-shell--subagent-group) :transcript-file)
+            agent-shell--transcript-file)))
     (when agent-shell--render-above-prompt
       (agent-shell--note-out-of-turn-activity state))
+    (unless agent-shell--subagent-group
+      (agent-shell--note-unknown-session state acp-notification))
     (agent-shell--dispatch-notification :state state :acp-notification acp-notification)))
+
+(defun agent-shell--notification-subagent-group (state acp-notification)
+  "Return ACP-NOTIFICATION's subagent group for `agent-shell--subagent-group'.
+
+Non-nil only when the notification's `sessionId' differs from STATE's
+own session and names a subagent `subagent_update' already registered
+in STATE (see `agent-shell--save-native-subagent') -- i.e. content
+attributed to a subagent.  A subagent's lifecycle notifications arrive
+on the session that spawned it, so they bind that session instead: the
+root's, or the spawning subagent's for a nested one."
+  (when (map-nested-elt state '(:session :id))
+    (agent-shell--session-subagent-group
+     state (map-nested-elt acp-notification '(params sessionId)))))
+
+(defconst agent-shell--agent-states '("running" "requires_action" "idle")
+  "Run states an agent can declare, as ACP v2's `state_update' names them.")
+
+(defun agent-shell--note-agent-state (state acp-notification agent-state
+                                            &optional stop-reason)
+  "Record AGENT-STATE, declared by ACP-NOTIFICATION, as STATE's run state.
+
+The state is the agent's word for whether it is working, which a client
+otherwise has to guess from output arriving with no request in flight.
+Emit `state-changed' when it changes, with STOP-REASON for an idle
+state.  Only the root session's state counts, and only a state in
+`agent-shell--agent-states': ACP reserves the rest for extensions."
+  (when (and (member agent-state agent-shell--agent-states)
+             (not agent-shell--subagent-group)
+             (let ((session-id (map-nested-elt acp-notification '(params sessionId))))
+               (or (null session-id)
+                   (equal session-id (map-nested-elt state '(:session :id)))))
+             (not (equal agent-state (map-elt state :agent-state))))
+    (agent-shell--ensure-state-key state :agent-state)
+    (map-put! state :agent-state agent-state)
+    (agent-shell--emit-event
+     :event 'state-changed
+     :data (list (cons :id nil)
+                 (cons :state agent-state)
+                 (cons :stop-reason stop-reason)))))
+
+(defun agent-shell--child-states (state)
+  "Return the run state of each of STATE's subagents and async tasks.
+
+Each element is (ID RUN-STATE STOP-REASON), in the terms of
+`agent-shell--note-agent-state'.  ID is \"subagent/\" or \"task/\" and
+the child's own id: a path under the root, as the Program Status
+Protocol (OSC 7501) names records.  A subagent runs until its record
+gains `:ended-at', waiting while its last update said
+\"requires_action\"; an async task until its `:state' is terminal."
+  (append
+   (mapcar (lambda (entry)
+             (let ((subagent (cdr entry)))
+               (cons (concat "subagent/" (car entry))
+                     (if (map-elt subagent :ended-at)
+                         (list "idle" (pcase (map-elt subagent :state)
+                                        ("completed" "end_turn")
+                                        ("failed" "error")
+                                        ("cancelled" "cancelled")))
+                       (list (if (equal (map-elt subagent :work-state)
+                                        "requires_action")
+                                 "requires_action"
+                               "running")
+                             nil)))))
+           (map-elt state :native-subagents))
+   (mapcar (lambda (entry)
+             (cons (concat "task/" (car entry))
+                   (pcase (plist-get (cdr entry) :state)
+                     ("completed" (list "idle" "end_turn"))
+                     ("failed" (list "idle" "error"))
+                     ("stopped" (list "idle" "cancelled"))
+                     (_ (list "running" nil)))))
+           (map-elt state :async-tasks))))
+
+(defun agent-shell--sync-child-states (state)
+  "Emit `state-changed' for each of STATE's children whose run state changed.
+Compares `agent-shell--child-states' with what was last reported, so
+every subagent and async task change can call it.  Each event carries
+the child's `:id'."
+  (when-let* ((buffer (map-elt state :buffer))
+              ((buffer-live-p buffer)))
+    (let ((reported (map-elt state :child-states))
+          (current (agent-shell--child-states state)))
+      (agent-shell--ensure-state-key state :child-states)
+      (map-put! state :child-states current)
+      (with-current-buffer buffer
+        (dolist (child current)
+          (unless (equal (cdr child) (cdr (assoc (car child) reported)))
+            (agent-shell--emit-event
+             :event 'state-changed
+             :data (list (cons :id (car child))
+                         (cons :state (nth 1 child))
+                         (cons :stop-reason (nth 2 child))))))))))
+
+(defun agent-shell--note-unknown-session (state acp-notification)
+  "Warn once that ACP-NOTIFICATION comes from a session STATE does not know.
+
+Content tagged with a session id that is neither STATE's own nor a
+subagent the agent announced still renders in the shell, as the root's
+would, since there is nowhere better for it.  A notice above it says
+where it really came from, so it does not read as the root's own work.
+Notified once per such session."
+  (when-let* ((session-id (map-nested-elt acp-notification '(params sessionId)))
+              (root-session-id (map-nested-elt state '(:session :id)))
+              ((not (equal session-id root-session-id)))
+              ((not (map-elt state :pending-restore)))
+              ((agent-shell--session-bound-notification-p acp-notification))
+              ((not (member session-id (map-elt state :unknown-sessions)))))
+    (agent-shell--ensure-state-key state :unknown-sessions)
+    (map-put! state :unknown-sessions
+              (cons session-id (map-elt state :unknown-sessions)))
+    (agent-shell--update-fragment
+     :state state
+     :block-id (format "unknown-session-%s" session-id)
+     :label-left (propertize "Notice" 'font-lock-face 'agent-shell-section-heading)
+     :body (format "Updates from session `%s` follow.  The agent never
+announced it as a subagent of this session, so they render here as if
+this session sent them."
+                   session-id)
+     :expanded t)))
 
 (cl-defun agent-shell--dispatch-notification (&key state acp-notification)
   "Render ACP-NOTIFICATION into STATE's shell buffer.
@@ -4342,6 +4936,12 @@ around this call to reflect whether the update arrived out of turn."
                     (equal (map-elt state :last-entry-type) "user_message_chunk")
                     (not (equal (map-nested-elt acp-notification '(params update sessionUpdate))
                                 "user_message_chunk")))
+           ;; User prompts may be replayed in multiple chunks.  Keep chunk
+           ;; text contiguous and add the live-path trailing separator only
+           ;; when the prompt is complete.
+           (agent-shell--append-transcript
+            :text "\n\n"
+            :file-path agent-shell--transcript-file)
            (with-current-buffer (map-elt state :buffer)
              ;; The marker appends at `point-max', which with a prompt held
              ;; at the buffer end is below it.  Narrow so it closes the
@@ -4355,12 +4955,13 @@ around this call to reflect whether the update arrived out of turn."
           ;; replayed through the normal dispatch path.
           ((map-elt state :pending-restore)
            (agent-shell--append-restore-notification state acp-notification))
+          ((member (map-nested-elt acp-notification '(params update sessionUpdate))
+                   '("compaction_update" "compaction_summary_chunk"))
+           (agent-shell--dispatch-notification
+            :state state
+            :acp-notification (agent-shell--compaction-as-tool-call
+                               state (map-nested-elt acp-notification '(params update)))))
           ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "agent_message_chunk")
-           ;; The agent has stopped acting and started answering, which
-           ;; breaks the activity run.  Fold the group `latest' left
-           ;; expanded now, rather than leaving it open behind a response
-           ;; that may stream for a while before the next group starts.
-           (agent-shell--collapse-expanded-activity-group state)
            ;; Decide message boundaries by ACP's `messageId' when present:
            ;; distinct messages must never coalesce, even if an interleaved
            ;; entry (e.g. a tool call) failed to advance `:last-entry-type'
@@ -4369,13 +4970,43 @@ around this call to reflect whether the update arrived out of turn."
            ;; boundary heuristic: a new run whenever the previous rendered
            ;; entry was not itself a message chunk.
            (let* ((message-id (map-nested-elt acp-notification '(params update messageId)))
+                  ;; Compared within the session the message belongs to: a
+                  ;; subagent's messages render here too, and the sessions
+                  ;; interleave.
+                  (message-session-id (or (map-nested-elt acp-notification '(params sessionId))
+                                          (map-nested-elt state '(:session :id))))
                   (new-message (if message-id
-                                   (not (equal message-id (map-elt state :last-agent-message-id)))
-                                 (not (equal (map-elt state :last-entry-type) "agent_message_chunk"))))
+                                   (not (equal message-id
+                                               (agent-shell--last-agent-message-id
+                                                state message-session-id)))
+                                 (not (equal (agent-shell--activity-group-session-entry-type state)
+                                             "agent_message_chunk"))))
+                  ;; ACP's `messageId' is optional.  Keep a separate
+                  ;; per-session fallback block when it is absent, because
+                  ;; the global chunk counter can advance while another
+                  ;; session streams a message between two of this session's
+                  ;; chunks.
+                  (message-block-id
+                   (or message-id
+                       (and (not new-message)
+                            (agent-shell--last-agent-message-block-id
+                             state message-session-id))))
                   (content (agent-shell--content-block-to-markdown
-                            (map-nested-elt acp-notification '(params update content)))))
+                            (map-nested-elt acp-notification '(params update content))))
+                  (whitespace-message (not (string-match-p "[^ \t\r\n]" content))))
+             (unless (or whitespace-message (agent-shell--subagent-row state))
+               (agent-shell--collapse-expanded-activity-group state))
              (when new-message
                (map-put! state :chunked-group-count (1+ (map-elt state :chunked-group-count)))
+               (unless message-id
+                 (setq message-block-id
+                       (if (eq (agent-shell--activity-group-session-key) :root)
+                           (number-to-string (map-elt state :chunked-group-count))
+                         (format "%s-%s"
+                                 message-session-id
+                                 (map-elt state :chunked-group-count))))
+                 (agent-shell--set-last-agent-message-block-id
+                  state message-session-id message-block-id))
                (agent-shell--append-transcript
                 :text (format "\n## Agent (%s)\n\n" (format-time-string "%F %T"))
                 :file-path agent-shell--transcript-file))
@@ -4390,20 +5021,44 @@ around this call to reflect whether the update arrived out of turn."
               :event 'agent-message-chunk
               :data (list (cons :text-chunk (map-nested-elt acp-notification '(params update content text)))
                           (cons :meta (map-nested-elt acp-notification '(params update _meta)))))
-             (agent-shell--update-streamed-fragment
-              :state state
-              ;; Out of turn, key under a dedicated namespace so the
-              ;; message forms its own fragment rather than coalescing
-              ;; into the previous turn's final message.
-              :namespace-id (unless (agent-shell--active-requests-p state) "out-of-turn")
-              ;; Key on `messageId' when present so distinct messages stay
-              ;; distinct; otherwise fall back to the per-run group count.
-              :block-id (format "%s-agent_message_chunk"
-                                (or message-id (map-elt state :chunked-group-count)))
-              :body content
-              :create-new new-message)
-             (map-put! state :last-agent-message-id message-id))
-           (map-put! state :last-entry-type "agent_message_chunk"))
+             (let (;; Out of turn, key under a dedicated namespace so the
+                   ;; message forms its own fragment rather than coalescing
+                   ;; into the previous turn's final message.  A subagent's
+                   ;; message resolves to its row's namespace instead, and
+                   ;; keeps it across the turn boundary its message may well
+                   ;; straddle.
+                   (namespace-id (agent-shell--fragment-namespace-id state))
+                   ;; Key on `messageId' when present so distinct messages
+                   ;; stay distinct; otherwise fall back to the per-run
+                   ;; group count.
+                   (block-id (format "%s-agent_message_chunk"
+                                     (or message-block-id
+                                         (map-elt state :chunked-group-count)))))
+               (agent-shell--update-streamed-fragment
+                :state state
+                :namespace-id namespace-id
+                :block-id block-id
+                :body content
+                :create-new new-message
+                :message-id message-id)
+               ;; A new message ends the previous one.
+               (when new-message
+                 (agent-shell--settle-open-message state block-id)
+                 (agent-shell--activity-group-set-session-fields
+                  state (cons :open-message
+                              (list (cons :namespace-id
+                                          (or namespace-id (map-elt state :request-count)))
+                                    (cons :block-id block-id))))))
+             (when-let* ((row (agent-shell--subagent-row state))
+                         ((agent-shell--note-subagent-activity
+                           state `((:kind . message)
+                                   (:block-id . ,(format "%s-agent_message_chunk"
+                                                         (or message-block-id
+                                                             (map-elt state :chunked-group-count))))))))
+               (agent-shell--refresh-subagent-row state row))
+             (agent-shell--set-last-agent-message-id state message-session-id message-id)
+             (agent-shell--activity-group-note-entry-type
+              state "agent_message_chunk" whitespace-message)))
           ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "tool_call")
            (let* ((tool-call-id (map-nested-elt acp-notification '(params update toolCallId)))
                   (content (map-nested-elt acp-notification '(params update content)))
@@ -4456,48 +5111,32 @@ around this call to reflect whether the update arrived out of turn."
                         (cons :tool-call (map-nested-elt state (list :tool-calls tool-call-id)))
                         (cons :meta (map-nested-elt acp-notification '(params update _meta)))))
            (agent-shell--render-tool-call-fragment :state state :tool-call-id tool-call-id)
-             ;; Display plan as markdown block if present
-             (when (map-nested-elt acp-notification '(params update rawInput plan))
-               (agent-shell--update-fragment
-                :state state
-                :block-id (concat tool-call-id "-plan")
-                :label-left (propertize "Proposed plan" 'font-lock-face 'agent-shell-section-heading)
-                :body (agent-shell--format-plan (map-nested-elt acp-notification '(params update rawInput plan)))
-                :expanded t)))
-           (map-put! state :last-entry-type "tool_call"))
+           ;; Display plan as markdown block if present
+           (when-let* ((raw-plan (map-nested-elt acp-notification '(params update rawInput plan)))
+                       (block-id (concat tool-call-id "-plan"))
+                       (text (agent-shell--plan-content-text raw-plan))
+                       ((agent-shell--plan-signal-new-p state block-id text)))
+             (agent-shell--update-fragment
+              :state state
+              :block-id block-id
+              :label-left (propertize "Proposed plan" 'font-lock-face 'agent-shell-section-heading)
+              :body (agent-shell--format-plan raw-plan)
+              :expanded t)))
+           (agent-shell--activity-group-note-entry-type state "tool_call"))
           ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "agent_thought_chunk")
-           (let* ((new-thought-p (not (equal (map-elt state :last-entry-type)
-                                             "agent_thought_chunk")))
+           (let* ((group-id (agent-shell--activity-group-current-id state))
+                  (new-thought-p
+                   (or (not (equal (agent-shell--activity-group-session-entry-type state)
+                                   "agent_thought_chunk"))
+                       (not (agent-shell--group-has-thought-p state group-id))))
                   (content (agent-shell--content-block-to-markdown
                             (map-nested-elt acp-notification '(params update content))))
-                  ;; Base face for the body.  The markdown styling rendered on
-                  ;; top layers its own faces ahead of it, so bold, links and
-                  ;; code spans in a thought keep their faces.  Set on both
-                  ;; properties for the reason
-                  ;; `agent-shell-markdown--mirror-face-to-font-lock-face'
-                  ;; gives: fontification clears a plain `face' (it covers a
-                  ;; collapsed body long before the renderer, and its mirror,
-                  ;; ever sees it), while `font-lock-face' only renders while
-                  ;; `font-lock-mode' is on.
-                  (body (agent-shell--add-text-properties
-                         content
-                         'face 'agent-shell-thought-body
-                         'font-lock-face 'agent-shell-thought-body))
-                  ;; Out of turn, key under a dedicated namespace so the
-                  ;; thought forms its own fragment rather than coalescing
-                  ;; into the previous turn's final thought (same request-count
-                  ;; and group-count).  ACP's ContentChunk.messageId is the
-                  ;; spec's intended discriminator here, but it is optional and
-                  ;; only populated by newer agents, so we group by turn
-                  ;; boundary instead.
-                  (namespace-id (unless (agent-shell--active-requests-p state)
-                                  "out-of-turn"))
-                  ;; Share the tool-call run counter so a thought lands in
-                  ;; the same activity group as the surrounding tool calls.
-                  ;; Read before `:last-entry-type' is advanced below;
-                  ;; stable across a thought's streamed chunks since
-                  ;; "agent_thought_chunk" keeps the run open.
-                  (group-id (agent-shell--activity-group-current-id state)))
+                  (row (agent-shell--subagent-row state))
+                  ;; Thoughts in one group (a subagent's row, or a root run
+                  ;; a tool call kept open) are told apart by how many came
+                  ;; before.
+                  (thought-index (max 0 (- (agent-shell--group-thought-count state group-id)
+                                           (if new-thought-p 0 1)))))
              (when new-thought-p
                (map-put! state :chunked-group-count (1+ (map-elt state :chunked-group-count)))
                (agent-shell--append-transcript
@@ -4506,49 +5145,108 @@ around this call to reflect whether the update arrived out of turn."
              (agent-shell--append-transcript
               :text (agent-shell--indent-markdown-headers content)
               :file-path agent-shell--transcript-file)
-             ;; Only a thought's first chunk renders synchronously, creating
-             ;; the block with its labels and group.  The rest only append to
-             ;; its body, so they go through the same batching as message
-             ;; chunks rather than re-rendering on every chunk.
-             (if new-thought-p
-                 (progn
-                   (agent-shell--update-fragment
-                    :state state
-                    :namespace-id namespace-id
-                    :block-id (format "%s-agent_thought_chunk"
-                                      (map-elt state :chunked-group-count))
-                    :label-left  (concat
-                                  (when-let* ((icon (agent-shell--thought-process-icon)))
-                                    (concat icon " "))
-                                  (propertize "Thinking" 'font-lock-face 'agent-shell-section-heading))
-                    :body body
-                    :expanded agent-shell-thought-process-expand-by-default
-                    :group-id group-id
-                    :group-label agent-shell--activity-group-label
-                    :group-expanded (agent-shell--activity-group-initial-expanded-p)
-                    :render-body-images t
-                    :above-last-prompt (not (agent-shell--active-requests-p state)))
-                   ;; Count this thought and relabel the header so a
-                   ;; thought-only group reads "Thinking"/"Thought" instead of
-                   ;; the neutral placeholder, and a mixed group can mention
-                   ;; it.  Both run once per thought run, not per streamed
-                   ;; chunk: the header label depends only on the thought
-                   ;; count (advanced here on `new-thought-p') and the group's
-                   ;; tool statuses (unchanged while a pure thought run
-                   ;; streams), so relabeling on every chunk repeats an
-                   ;; identical update and its buffer scan.
-                   (agent-shell--count-group-thought state group-id)
-                   (agent-shell--refresh-activity-group-header state group-id)
-                   (agent-shell--sync-activity-group-fold
-                    :state state :group-id group-id :namespace-id namespace-id))
-               (agent-shell--update-streamed-fragment
-                :state state
-                :namespace-id namespace-id
-                :block-id (format "%s-agent_thought_chunk"
-                                  (map-elt state :chunked-group-count))
-                :body body
-                :above-last-prompt (not (agent-shell--active-requests-p state)))))
-           (map-put! state :last-entry-type "agent_thought_chunk"))
+             (let* ((namespace-id (map-elt row :namespace-id))
+                    (block-id (if (or row (> thought-index 0))
+                                  (format "%s-agent_thought_chunk-%s" group-id thought-index)
+                                (format "%s-agent_thought_chunk" group-id)))
+                    ;; Base face for the body.  The markdown styling rendered
+                    ;; on top layers its own faces ahead of it, so bold, links
+                    ;; and code spans in a thought keep their faces.  Set on
+                    ;; both properties for the reason
+                    ;; `agent-shell-markdown--mirror-face-to-font-lock-face'
+                    ;; gives: fontification clears a plain `face' (it covers a
+                    ;; collapsed body long before the renderer, and its
+                    ;; mirror, ever sees it), while `font-lock-face' only
+                    ;; renders while `font-lock-mode' is on.
+                    (body (agent-shell--add-text-properties
+                           content
+                           'face 'agent-shell-thought-body
+                           'font-lock-face 'agent-shell-thought-body))
+                    (above-last-prompt (not (agent-shell--active-requests-p state)))
+                    (fragment-args
+                     (list
+                      :label-left (concat
+                                   (when-let* ((icon (agent-shell--thought-process-icon)))
+                                     (concat icon " "))
+                                   (propertize "Thinking" 'font-lock-face 'agent-shell-section-heading))
+                      :expanded agent-shell-thought-process-expand-by-default
+                      :group-id (unless row group-id)
+                      :group-label agent-shell--activity-group-label
+                      :group-expanded (agent-shell--activity-group-initial-expanded-p)
+                      :navigation nil)))
+               (if new-thought-p
+                   ;; Open the thought, and with it its group, at once: the
+                   ;; header refresh and fold sync below find it in the buffer.
+                   (apply #'agent-shell--update-fragment
+                          :state state
+                          ;; Thoughts share their activity group's namespace
+                          ;; with tools.  A turn boundary starts a new run, not
+                          ;; a second namespace for the same group.  Subagents
+                          ;; keep their pinned row namespace.
+                          :namespace-id namespace-id
+                          ;; The activity group is globally unique and remains
+                          ;; stable across a thought's streamed chunks,
+                          ;; including when another session starts a thought
+                          ;; between them.
+                          :block-id block-id
+                          :body body
+                          :render-body-images t
+                          :above-last-prompt above-last-prompt
+                          fragment-args)
+                 ;; Continuations batch like message chunks: each render
+                 ;; reflows the thought's body, so one per chunk costs a
+                 ;; long thought dearly.
+                 (agent-shell--update-streamed-fragment
+                  :state state
+                  :namespace-id namespace-id
+                  :block-id block-id
+                  :body body
+                  :above-last-prompt above-last-prompt
+                  :fragment-args fragment-args)))
+             ;; Count this thought and relabel the header so a thought-only
+             ;; group reads "Thinking"/"Thought" instead of the neutral
+             ;; placeholder, and a mixed group can mention it.  Both run once
+             ;; per thought run, not per streamed chunk: the header label
+             ;; depends only on the thought count (advanced here on
+             ;; `new-thought-p') and the group's tool statuses (unchanged
+             ;; while a pure thought run streams), so relabeling on every
+             ;; chunk repeats an identical update and its buffer scan.
+             (when new-thought-p
+               (agent-shell--count-group-thought state group-id)
+               (when row
+                 (agent-shell--note-subagent-activity
+                  state `((:kind . thought)
+                          (:block-id . ,(format "%s-agent_thought_chunk-%s"
+                                                group-id thought-index)))))
+               (if row
+                   (agent-shell--refresh-subagent-row state row)
+                 (agent-shell--refresh-activity-group-header state group-id)
+                 (agent-shell--sync-activity-group-fold
+                  :state state :group-id group-id))))
+           (agent-shell--activity-group-note-entry-type state "agent_thought_chunk"))
+          ((and (equal (map-nested-elt acp-notification '(params update sessionUpdate)) "user_message_chunk")
+                (agent-shell--subagent-row state))
+           ;; A subagent's prompt is what its parent told it, replayed when
+           ;; a session loads.  It is no user submission, so it neither
+           ;; opens a page nor reaches the shell's prompt history: it
+           ;; renders in the subagent's buffer like the rest of its work.
+           (let ((new-prompt-p (not (equal (agent-shell--activity-group-session-entry-type state)
+                                           "user_message_chunk"))))
+             (when new-prompt-p
+               (map-put! state :chunked-group-count (1+ (map-elt state :chunked-group-count))))
+             (agent-shell--update-fragment
+              :state state
+              :block-id (format "%s-user_message_chunk" (map-elt state :chunked-group-count))
+              :label-left (propertize "Prompt" 'font-lock-face 'agent-shell-section-heading)
+              :body (or (map-nested-elt acp-notification '(params update content text)) "")
+              :create-new new-prompt-p
+              :append (not new-prompt-p)
+              :expanded t))
+           ;; Its own record only.  The shared `:last-entry-type' reading
+           ;; "user_message_chunk" is what closes a replayed root prompt on
+           ;; the next update, and this prompt opened none in the shell.
+           (agent-shell--activity-group-set-session-fields
+            state (cons :last-entry-type "user_message_chunk")))
           ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "user_message_chunk")
            ;; A user_message_chunk replays a user submission.  Render it
            ;; while a `session/load' or `session/push' is active; with no
@@ -4567,13 +5265,29 @@ around this call to reflect whether the update arrived out of turn."
                                      (format "[%s]" (or (map-nested-elt acp-notification '(params update content type))
                                                         "unknown")))))
                (when new-prompt-p
+                 ;; A replayed prompt follows the previous turn's agent
+                 ;; message, whose `agent_message_chunk' body ends
+                 ;; without a trailing newline.  Separate it so the
+                 ;; `## User' header lands on its own line instead of
+                 ;; gluing onto the agent's last words.
+                 (agent-shell--separate-transcript-after-agent-message
+                  :last-entry-type (map-elt state :last-entry-type)
+                  :file-path agent-shell--transcript-file)
                  (map-put! state :chunked-group-count (1+ (map-elt state :chunked-group-count)))
+                 ;; Every replayed turn shares one `:request-count', so its
+                 ;; prompt is what starts a fresh turn of plan dedupe (see
+                 ;; `agent-shell--plan-signal-new-p').
+                 (map-put! (agent-shell--ensure-state-key state :plan-signals)
+                           :plan-signals nil)
                  (agent-shell--append-transcript
                   :text (format "## User (%s)\n\n" (format-time-string "%F %T"))
                   :file-path agent-shell--transcript-file))
+               ;; Write the prompt raw, matching the live submit path
+               ;; (see the "## User" write at turn start), so a restored
+               ;; transcript renders identically to a live one rather
+               ;; than wrapping the prompt in a `> ' blockquote.
                (agent-shell--append-transcript
-                :text (format "> %s\n"
-                              (agent-shell--indent-markdown-headers content-text))
+                :text (agent-shell--indent-markdown-headers content-text)
                 :file-path agent-shell--transcript-file)
                (agent-shell--update-text
                 :state state
@@ -4597,7 +5311,7 @@ around this call to reflect whether the update arrived out of turn."
                                     'font-lock-face 'agent-shell-input))
                 :create-new new-prompt-p
                 :append t))
-             (map-put! state :last-entry-type "user_message_chunk"))
+             (agent-shell--activity-group-note-entry-type state "user_message_chunk"))
             ((not (agent-shell--active-requests-p state))
              ;; No session/load or session/push to attach this echo to,
              ;; and unlike tool calls or message chunks from a background
@@ -4612,13 +5326,135 @@ around this call to reflect whether the update arrived out of turn."
               :append t
               :above-last-prompt t))))
           ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "plan")
-           (agent-shell--update-fragment
+           (let* ((entries (map-nested-elt acp-notification '(params update entries)))
+                  (text (agent-shell--plan-content-text entries)))
+             (when (agent-shell--plan-signal-new-p state "plan" text)
+               (agent-shell--update-fragment
+                :state state
+                :block-id "plan"
+                :label-left (propertize "Plan" 'font-lock-face 'agent-shell-section-heading)
+                :body (agent-shell--format-plan entries)
+                :expanded t)
+               (when-let* ((row (agent-shell--subagent-row state))
+                           ((agent-shell--note-subagent-activity
+                             state `((:kind . plan) (:block-id . "plan")
+                                     (:text . ,(agent-shell--plan-progress-text entries))))))
+                 (agent-shell--refresh-subagent-row state row))))
+           (agent-shell--activity-group-note-entry-type state "plan"))
+          ((equal (map-nested-elt acp-notification '(params update sessionUpdate))
+                  "subagent_update")
+           ;; The subagents RFD's upsert: it arrives on the parent and
+           ;; names the child `sessionId'.  Its first sighting is the
+           ;; spawn.
+           (agent-shell--on-subagent-update
             :state state
-            :block-id "plan"
-            :label-left (propertize "Plan" 'font-lock-face 'agent-shell-section-heading)
-            :body (agent-shell--format-plan (map-nested-elt acp-notification '(params update entries)))
-            :expanded t)
-           (map-put! state :last-entry-type "plan"))
+            :subagent-session-id (map-nested-elt acp-notification '(params update sessionId))
+            :update (map-nested-elt acp-notification '(params update)))
+           (agent-shell--activity-group-note-entry-type state "subagent_update"))
+          ((equal (map-nested-elt acp-notification '(params update sessionUpdate))
+                  "session_message")
+           ;; Usually to an announced child, so it renders in the child's
+           ;; buffer.  To a session nobody announced (a restore that
+           ;; replays only the last turn can drop the announcement), it
+           ;; renders in the shell after `agent-shell--note-unknown-session'.
+           (agent-shell--on-session-message
+            :state state
+            :update (map-nested-elt acp-notification '(params update)))
+           (agent-shell--activity-group-note-entry-type state "session_message"))
+          ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "async_task_spawned")
+           (let* ((async-task-id (map-nested-elt acp-notification '(params update asyncTaskId)))
+                  (name (map-nested-elt acp-notification '(params update name)))
+                  (task-type (map-nested-elt acp-notification '(params update taskType)))
+                  (description (map-nested-elt acp-notification '(params update description)))
+                  (can-stop (map-nested-elt acp-notification '(params update canStop)))
+                  ;; False for tasks already represented by their own card
+                  ;; (e.g. a backgrounded Bash tool call): a second card here
+                  ;; would just duplicate that one.  It says nothing about
+                  ;; whether the task exists or can be stopped, so it gates
+                  ;; the rendering below and nothing else.
+                  (show-in-transcript (map-nested-elt acp-notification
+                                                      '(params update showInTranscript))))
+             ;; Registered either way.  `canStop' is the agent's own,
+             ;; separate claim, and `agent-shell-stop-async-task' can only
+             ;; offer what the registry holds.  Later `async_task_progress'
+             ;; and `async_task_state_update' notifications look themselves
+             ;; up here too.
+             (agent-shell--save-async-task state async-task-id name task-type description
+                                           can-stop show-in-transcript)
+             (agent-shell--note-async-task-links
+              state async-task-id (map-nested-elt acp-notification '(params update)))
+             (agent-shell-subagents--changed state)
+             (when show-in-transcript
+               (agent-shell--render-tracked-work
+                :state state
+                :block-id (agent-shell--async-task-block-id async-task-id)
+                :status "running"
+                :name (or name task-type "Background task")
+                :body (agent-shell--format-async-task-body description nil nil nil)
+                :expanded agent-shell-tool-use-expand-by-default)
+               ;; Only when something was drawn: advancing this with nothing
+               ;; on screen splits a streaming agent message in two.
+               (agent-shell--activity-group-note-entry-type state "async_task_spawned"))))
+          ((and (equal (map-nested-elt acp-notification '(params update sessionUpdate)) "async_task_progress")
+                (agent-shell--async-task state (map-nested-elt acp-notification '(params update asyncTaskId))))
+           (let ((async-task-id (map-nested-elt acp-notification '(params update asyncTaskId))))
+             ;; Deliberately not a state write: `async_task_progress' carries
+             ;; no `state' of its own and the agent sends one for any
+             ;; non-terminal task, paused included, so treating it as
+             ;; "running" resumes a paused task in the registry the stop
+             ;; command reads.  `async_task_state_update' owns the state.
+             ;; A task that draws no card of its own is tracked but not
+             ;; drawn, the same as when it spawned.
+             (agent-shell--update-async-task
+              state async-task-id
+              (list :summary (map-nested-elt acp-notification '(params update summary))
+                    :last-tool-name (map-nested-elt acp-notification '(params update lastToolName))
+                    :usage (map-nested-elt acp-notification '(params update usage))
+                    :description (map-nested-elt acp-notification '(params update description))))
+             (agent-shell--note-async-task-links
+              state async-task-id (map-nested-elt acp-notification '(params update)))
+             (agent-shell-subagents--changed state)
+             (when-let* ((registered (agent-shell--async-task state async-task-id))
+                         ((map-elt registered :show-in-transcript)))
+               (agent-shell--render-tracked-work
+                :state state
+                :block-id (agent-shell--async-task-block-id async-task-id)
+                :status (or (map-elt registered :state) "running")
+                :name (or (map-elt registered :name)
+                          (map-elt registered :task-type)
+                          "Background task")
+                :body (agent-shell--format-async-task-body
+                       (map-elt registered :description)
+                       (map-elt registered :summary)
+                       (map-elt registered :last-tool-name)
+                       (map-elt registered :usage)))
+               (agent-shell--activity-group-note-entry-type state "async_task_progress"))))
+          ((and (equal (map-nested-elt acp-notification '(params update sessionUpdate)) "async_task_state_update")
+                (agent-shell--async-task state (map-nested-elt acp-notification '(params update asyncTaskId))))
+           (let* ((async-task-id (map-nested-elt acp-notification '(params update asyncTaskId)))
+                  (task-state (map-nested-elt acp-notification '(params update state))))
+             (agent-shell--set-async-task-state state async-task-id task-state)
+             (agent-shell--update-async-task
+              state async-task-id
+              (list :summary (map-nested-elt acp-notification '(params update summary))))
+             (agent-shell--note-async-task-links
+              state async-task-id (map-nested-elt acp-notification '(params update)))
+             (agent-shell-subagents--changed state)
+             (when-let* ((registered (agent-shell--async-task state async-task-id))
+                         ((map-elt registered :show-in-transcript)))
+               (agent-shell--render-tracked-work
+                :state state
+                :block-id (agent-shell--async-task-block-id async-task-id)
+                :status task-state
+                :name (or (map-elt registered :name)
+                          (map-elt registered :task-type)
+                          "Background task")
+                :body (agent-shell--format-async-task-body
+                       (map-elt registered :description)
+                       (map-elt registered :summary)
+                       (map-elt registered :last-tool-name)
+                       (map-elt registered :usage)))
+               (agent-shell--activity-group-note-entry-type state "async_task_state_update"))))
           ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "tool_call_update")
            (let* ((tool-call-id (map-nested-elt acp-notification '(params update toolCallId)))
                   (old-tool-call (map-nested-elt state `(:tool-calls ,tool-call-id)))
@@ -4673,8 +5509,20 @@ around this call to reflect whether the update arrived out of turn."
                         (list (cons :raw-output raw-output)))
                       (when-let* ((locations (map-nested-elt acp-notification '(params update locations))))
                         (list (cons :locations locations)))
+                      ;; Why a failed call never ran (claude-agent-acp).
+                      (when-let* ((kind (map-elt (map-elt meta 'claudeCode) 'nonExecutionKind)))
+                        (list (cons :non-execution-kind kind)))
                       (when display-terminal-p
                         (list (cons :display-terminal-p t)))
+                      ;; claude-agent-acp's AIR `asyncTasks' marker: the
+                      ;; command went on in the background.  Its card
+                      ;; follows the command's task from here, possibly
+                      ;; turns later, so it keeps the page it is on.
+                      (when (eq (map-nested-elt meta '(jetbrains air asyncTasks backgrounded)) t)
+                        (append (list (cons :backgrounded t))
+                                (unless (or agent-shell--subagent-group
+                                            (map-elt old-tool-call :namespace-id))
+                                  (list (cons :namespace-id (map-elt state :request-count))))))
                       (when terminal-output
                         (list (cons :terminal-output terminal-output)))
                       (when (or terminal-exit-code terminal-exit-signal)
@@ -4691,18 +5539,7 @@ around this call to reflect whether the update arrived out of turn."
            ;; See https://github.com/xenodium/agent-shell/issues/617
            (when-let* ((tool-call (map-nested-elt state (list :tool-calls tool-call-id)))
                        ((map-elt tool-call :permission-request-id)))
-             (agent-shell--update-fragment
-              :state state
-              :block-id (format "permission-%s" tool-call-id)
-              :body (with-current-buffer (map-elt state :buffer)
-                      (agent-shell--make-tool-call-permission-text
-                       :tool-call tool-call
-                       :tool-call-id tool-call-id
-                       :client (map-elt state :client)
-                       :state state))
-              :expanded t
-              :navigation 'never
-              :above-last-prompt (not (agent-shell--active-requests-p state))))
+             (agent-shell--render-permission-fragment state tool-call-id))
            (agent-shell--cancel-idle-timer)
            (agent-shell--emit-event
             :event 'tool-call-update
@@ -4722,7 +5559,7 @@ around this call to reflect whether the update arrived out of turn."
                         (not (map-elt tool-call :transcript-logged-p)))
                (agent-shell--append-transcript
                 :text (agent-shell--make-transcript-tool-call-entry
-                       :status status
+                       :status (agent-shell--tool-call-display-status tool-call)
                        :title (map-elt tool-call :title)
                        :kind (map-elt tool-call :kind)
                        :description (map-elt tool-call :description)
@@ -4738,15 +5575,13 @@ around this call to reflect whether the update arrived out of turn."
              ;; likely selected one of: accepted/rejected/always.
              ;; Remove stale permission dialog.
              (when (member status '("completed" "failed"))
-               ;; block-id must be the same as the one used as
-               ;; agent-shell--update-fragment param by "session/request_permission".
-               (agent-shell--delete-fragment :state state :block-id (format "permission-%s" tool-call-id)))
+               (agent-shell--delete-permission-fragment state tool-call-id))
              (agent-shell--render-tool-call-fragment :state state :tool-call-id tool-call-id)
              ;; Only advance the run boundary when this update introduced a new
              ;; tool call (appended at the end).  An in-place update of an
              ;; earlier tool must not erase an intervening entry's boundary.
              (when tool-newly-grouped
-               (map-put! state :last-entry-type "tool_call_update")))))
+               (agent-shell--activity-group-note-entry-type state "tool_call_update")))))
           ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "available_commands_update")
            (map-put! state :available-commands (map-nested-elt acp-notification '(params update availableCommands)))
            (agent-shell--update-bootstrapping-fragment
@@ -4754,7 +5589,7 @@ around this call to reflect whether the update arrived out of turn."
             :block-id "available_commands_update"
             :label-left (propertize "Available /commands" 'font-lock-face 'agent-shell-section-heading)
             :body (agent-shell--format-available-commands (map-nested-elt acp-notification '(params update availableCommands))))
-           (map-put! state :last-entry-type "available_commands_update"))
+           (agent-shell--activity-group-note-entry-type state "available_commands_update"))
           ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "current_mode_update")
            (let ((updated-session (map-elt state :session))
                  (new-mode-id (map-nested-elt acp-notification '(params update currentModeId))))
@@ -4766,21 +5601,46 @@ around this call to reflect whether the update arrived out of turn."
                        (agent-shell--get-available-modes state)))
              ;; Note: No need to set :last-entry-type as no text was inserted.
              (agent-shell--update-header-and-mode-line)))
+          ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "state_update")
+           ;; ACP v2's run state, which omp also sends over v1 when the
+           ;; client asks (`stateUpdate' in `clientCapabilities._meta').
+           (agent-shell--note-agent-state
+            state acp-notification
+            (map-nested-elt acp-notification '(params update state))
+            (map-nested-elt acp-notification '(params update stopReason))))
           ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "session_info_update")
            (with-current-buffer (map-elt state :buffer)
              (agent-shell--set-session-title
               (map-nested-elt acp-notification '(params update title))))
+           ;; AIR sessionIndex: archiving closes the session.  The agent
+           ;; reports it only to the connection that has the session
+           ;; loaded, which is this shell's own.  acp.el decodes JSON
+           ;; false as nil, so only a present flag changes the state.
+           (let ((air (map-nested-elt acp-notification
+                                      '(params update _meta jetbrains air))))
+             (when (and (listp air) (assq 'archived air))
+               (agent-shell--set-session-archived
+                state (eq (map-elt air 'archived) t))))
            ;; Note: No need to set :last-entry-type as no text was inserted.
            nil)
           ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "config_option_update")
-           (agent-shell--save-config-options
-            :state state
-            :acp-config-options (map-nested-elt acp-notification '(params update configOptions)))
-           (agent-shell--update-header-and-mode-line)
-           (agent-shell--emit-event
-            :event 'config-option-update
-            :data (list (cons :config-options (agent-shell--config-options state))
-                        (cons :meta (map-nested-elt acp-notification '(params update _meta)))))
+           ;; claude-agent-acp also reports each native subagent's model
+           ;; and effort on the subagent's session.  Those describe the
+           ;; subagent and must not replace the root's options.  Match on
+           ;; the session id rather than `agent-shell--subagent-group': a
+           ;; `last' or `first-last' restore drops the `subagent_update'
+           ;; that registers a child, yet replays its config options.
+           (when (let ((session-id (map-nested-elt acp-notification '(params sessionId)))
+                       (root-id (map-nested-elt state '(:session :id))))
+                   (or (null session-id) (null root-id) (equal session-id root-id)))
+             (agent-shell--save-config-options
+              :state state
+              :acp-config-options (map-nested-elt acp-notification '(params update configOptions)))
+             (agent-shell--update-header-and-mode-line)
+             (agent-shell--emit-event
+              :event 'config-option-update
+              :data (list (cons :config-options (agent-shell--config-options state))
+                          (cons :meta (map-nested-elt acp-notification '(params update _meta))))))
            ;; Note: No need to set :last-entry-type as no text was inserted.
            nil)
           ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "usage_update")
@@ -4815,7 +5675,7 @@ around this call to reflect whether the update arrived out of turn."
             :body (agent-shell--make-unhandled-notification-body acp-notification)
             :append t
             :above-last-prompt (not (shell-maker-busy)))
-           (map-put! state :last-entry-type nil))))
+           (agent-shell--activity-group-note-entry-type state nil))))
         ((equal (map-elt acp-notification 'method) "auth/status_update")
          (map-put! state :auth-status
                    (agent-shell--make-auth-status (map-elt acp-notification 'params)))
@@ -4828,6 +5688,28 @@ around this call to reflect whether the update arrived out of turn."
           :event 'auth-status-update
           :data (list (cons :auth-status (map-elt state :auth-status))
                       (cons :meta (map-nested-elt acp-notification '(params _meta))))))
+        ((and (equal (map-elt acp-notification 'method) "_claude/sdkMessage")
+              (equal (map-nested-elt acp-notification '(params message subtype))
+                     "vcs_state_changed"))
+         ;; claude-agent-acp forwards the raw SDK messages a session's
+         ;; `emitRawSDKMessages' filter names.  The CLI sends this one
+         ;; after a shell command it sees commit, push, merge or rebase.
+         ;; Nothing renders: subscribers act on it.
+         (let ((message (map-nested-elt acp-notification '(params message))))
+           (agent-shell--emit-event
+            :event 'vcs-state-changed
+            :data (list (cons :kind (map-elt message 'kind))
+                        (cons :branch (map-elt message 'branch))
+                        (cons :cwd (map-elt message 'cwd))))))
+        ((and (equal (map-elt acp-notification 'method) "_claude/sdkMessage")
+              (equal (map-nested-elt acp-notification '(params message subtype))
+                     "session_state_changed"))
+         ;; The CLI's own run state, in ACP v2's `state_update' vocabulary.
+         ;; It also covers the turns the CLI starts on its own, such as the
+         ;; follow-up to a finished background task.
+         (agent-shell--note-agent-state
+          state acp-notification
+          (map-nested-elt acp-notification '(params message state))))
         (acp-logging-enabled
          (agent-shell--update-fragment
           :state state
@@ -4837,10 +5719,73 @@ around this call to reflect whether the update arrived out of turn."
           :body (agent-shell--make-unhandled-notification-body acp-notification)
           :append t
           :above-last-prompt (not (shell-maker-busy)))
-         (map-put! state :last-entry-type nil))))
+         (agent-shell--activity-group-note-entry-type state nil))))
+
+(defun agent-shell--render-permission-fragment (state tool-call-id)
+  "Render TOOL-CALL-ID's permission dialog in STATE.
+
+A dialog a native subagent asks for renders twice: in the shell, headed
+with the subagent's name, since that is where the user is, and in the
+subagent's own buffer beside the tool call it is about.  Either copy
+answers the request, and answering removes both (see
+`agent-shell--delete-permission-fragment').  The shell's copy carries
+the name because nothing else says whose request it is."
+  (let ((body (with-current-buffer (map-elt state :buffer)
+                (agent-shell--make-tool-call-permission-text
+                 :tool-call (map-nested-elt state (list :tool-calls tool-call-id))
+                 :tool-call-id tool-call-id
+                 :client (map-elt state :client)
+                 :state state)))
+        (block-id (format "permission-%s" tool-call-id))
+        (subagent (cdr-safe agent-shell--subagent-group)))
+    (let ((agent-shell--subagent-group nil))
+      (agent-shell--update-fragment
+       :state state
+       :block-id block-id
+       :label-left (when subagent
+                     (concat (or (agent-shell--subagent-name-label subagent) "Subagent")
+                             " "
+                             (propertize "needs approval"
+                                         'font-lock-face 'agent-shell-section-heading)))
+       :body body
+       :expanded t
+       :navigation 'never
+       :above-last-prompt (not (agent-shell--active-requests-p state))))
+    (when subagent
+      (agent-shell--update-fragment
+       :state state
+       :block-id block-id
+       :body body
+       :expanded t
+       :navigation 'never))))
+
+(defun agent-shell--delete-permission-fragment (state tool-call-id)
+  "Remove TOOL-CALL-ID's permission dialog from wherever STATE rendered it.
+That is the shell and, for a native subagent's tool call, the
+subagent's buffer too (see `agent-shell--render-permission-fragment')."
+  (let ((block-id (format "permission-%s" tool-call-id)))
+    (let ((agent-shell--subagent-group nil))
+      (agent-shell--delete-fragment :state state :block-id block-id))
+    (when-let* ((group (agent-shell--session-subagent-group
+                        state (map-nested-elt state (list :tool-calls tool-call-id
+                                                          :subagent-session-id)))))
+      (let ((agent-shell--subagent-group group))
+        (agent-shell--delete-fragment :state state :block-id block-id)))))
 
 (cl-defun agent-shell--on-request (&key state acp-request)
-  "Handle incoming ACP-REQUEST using STATE."
+  "Handle incoming ACP-REQUEST using STATE.
+
+A permission request from a native subagent binds that subagent as the
+dispatching session (see `agent-shell--subagent-group'), the way its
+notifications do."
+  (let ((agent-shell--subagent-group
+         (when (equal (map-elt acp-request 'method) "session/request_permission")
+           (agent-shell--session-subagent-group
+            state (map-nested-elt acp-request '(params sessionId))))))
+    (agent-shell--dispatch-request :state state :acp-request acp-request)))
+
+(cl-defun agent-shell--dispatch-request (&key state acp-request)
+  "Handle ACP-REQUEST using STATE, as `agent-shell--on-request' bound it."
   (cond ((equal (map-elt acp-request 'method) "session/request_permission")
          (agent-shell--save-tool-call
           state (map-nested-elt acp-request '(params toolCall toolCallId))
@@ -4875,28 +5820,23 @@ around this call to reflect whether the update arrived out of turn."
                                                        :tool-call-id tool-call-id)
                                                       t)))))))
            (unless permission-handled
-             (when (map-nested-elt acp-request '(params toolCall rawInput plan))
+             (when-let* ((raw-plan (map-nested-elt acp-request '(params toolCall rawInput plan)))
+                         (block-id (concat tool-call-id "-plan"))
+                         (text (agent-shell--plan-content-text raw-plan))
+                         ((agent-shell--plan-signal-new-p state block-id text)))
                (agent-shell--update-fragment
                 :state state
-                :block-id (concat tool-call-id "-plan")
+                :block-id block-id
                 :label-left (propertize "Proposed plan" 'font-lock-face 'agent-shell-section-heading)
-                :body (agent-shell--format-plan (map-nested-elt acp-request '(params toolCall rawInput plan)))
+                :body (agent-shell--format-plan raw-plan)
                 :expanded t
                 :above-last-prompt (not (agent-shell--active-requests-p state))))
-             ;; block-id must be the same as the one used
-             ;; in agent-shell--delete-fragment param.
-             (agent-shell--update-fragment
-              :state state
-              :block-id (format "permission-%s" tool-call-id)
-              :body (with-current-buffer (map-elt state :buffer)
-                      (agent-shell--make-tool-call-permission-text
-                       :tool-call (map-nested-elt state (list :tool-calls tool-call-id))
-                       :tool-call-id tool-call-id
-                       :client (map-elt state :client)
-                       :state state))
-              :expanded t
-              :navigation 'never
-              :above-last-prompt (not (agent-shell--active-requests-p state)))
+             (agent-shell--render-permission-fragment state tool-call-id)
+             (when-let* ((row (agent-shell--subagent-row state))
+                         ((agent-shell--note-subagent-activity
+                           state `((:kind . permission) (:id . ,tool-call-id)
+                                   (:block-id . ,(format "permission-%s" tool-call-id))))))
+               (agent-shell--refresh-subagent-row state row))
              (agent-shell-jump-to-latest-permission-button-row)
              (when-let* (((map-elt state :buffer))
                          (viewport-buffer (agent-shell-viewport--buffer
@@ -4912,7 +5852,7 @@ around this call to reflect whether the update arrived out of turn."
                 :event 'permission-request
                 :data data)
                (agent-shell--start-idle-timer :event 'permission-request :data data))
-             (map-put! state :last-entry-type "session/request_permission"))))
+             (agent-shell--activity-group-note-entry-type state "session/request_permission"))))
         ((equal (map-elt acp-request 'method) "fs/read_text_file")
          (agent-shell--on-fs-read-text-file-request
           :state state
@@ -4945,7 +5885,7 @@ around this call to reflect whether the update arrived out of turn."
                         (:error . ,(acp-make-error
                                     :code -32601
                                     :message (format "Method not found: %s" method)))))
-           (map-put! state :last-entry-type nil)))))
+           (agent-shell--activity-group-note-entry-type state nil)))))
 
 (cl-defun agent-shell--extract-buffer-text (&key buffer line limit)
   "Extract text from BUFFER starting from LINE with optional LIMIT.
@@ -5585,14 +6525,74 @@ answering \"Unsupported protocol version\", the shell's failure reads:
              (format "%s: %s" failure reason)
            failure))))))
 
+(defun agent-shell--compaction-as-tool-call (state update)
+  "Return the tool-call notification that renders compaction UPDATE in STATE.
+
+UPDATE is a `compaction_update' or `compaction_summary_chunk' from the
+ACP session-compaction contract.  It is drawn as the \"Compact
+conversation\" tool call agents send to clients without that
+capability, so live and replayed compactions look the same as before;
+the difference is that the summary arrives as the tool call's content
+rather than as a user prompt.  Summary chunks accumulate in STATE's
+`:compaction-summaries'; a terminal update with its own summary
+replaces them.  A cancelled compaction reads as interrupted, the
+closest tool-call status."
+  (let* ((compaction-id (map-elt update 'compactionId))
+         (kind (map-elt update 'sessionUpdate))
+         (summaries (map-elt state :compaction-summaries))
+         (summary (cond
+                   ((equal kind "compaction_summary_chunk")
+                    (concat (or (map-elt summaries compaction-id) "")
+                            (or (map-nested-elt update '(content text)) "")))
+                   ((map-elt update 'summary)
+                    (mapconcat (lambda (block) (or (map-elt block 'text) ""))
+                               (map-elt update 'summary) ""))
+                   (t (map-elt summaries compaction-id))))
+         (status (pcase (map-elt update 'status)
+                   ('nil "in_progress")
+                   ("cancelled" "interrupted")
+                   (other other)))
+         (text (if (and (equal status "failed") (map-elt update 'error))
+                   (format "Compaction failed: %s" (map-elt update 'error))
+                 summary)))
+    ;; A state built before this key existed (a session alive across a
+    ;; package reload) has no slot to accumulate into; it still renders.
+    (when (and summary (assq :compaction-summaries state))
+      (setf (map-elt summaries compaction-id nil #'equal) summary)
+      (map-put! state :compaction-summaries summaries))
+    `((method . "session/update")
+      (params
+       . ((update
+           . ((sessionUpdate . ,(if (map-nested-elt state `(:tool-calls ,compaction-id))
+                                    "tool_call_update"
+                                  "tool_call"))
+              (toolCallId . ,compaction-id)
+              (title . "Compact conversation")
+              (kind . "think")
+              (status . ,status)
+              ,@(when (and text (not (string-empty-p text)))
+                  `((content . [((type . "content")
+                                 (content . ((type . "text")
+                                             (text . ,text))))]))))))))))
+
 (defun agent-shell--save-tool-call (state tool-call-id tool-call)
-  "Store TOOL-CALL with TOOL-CALL-ID in STATE's :tool-calls alist."
+  "Store TOOL-CALL with TOOL-CALL-ID in STATE's :tool-calls alist.
+
+A tool call first seen while a native subagent dispatches is stamped
+with that subagent's `:subagent-session-id', which is how a permission
+dialog answered from the shell finds its copy in the subagent's buffer,
+see `agent-shell--delete-permission-fragment'."
   (let* ((tool-calls (map-elt state :tool-calls))
          (old-tool-call (map-elt tool-calls tool-call-id))
          (updated-tools (copy-alist tool-calls))
          (tool-call-overrides (seq-filter (lambda (pair)
                                             (cdr pair))
-                                          tool-call)))
+                                          (if (and (not old-tool-call)
+                                                   agent-shell--subagent-group)
+                                              (cons (cons :subagent-session-id
+                                                          (car agent-shell--subagent-group))
+                                                    tool-call)
+                                            tool-call))))
     (setf (map-elt updated-tools tool-call-id)
           (if old-tool-call
               (map-merge 'alist old-tool-call tool-call-overrides)
@@ -5708,6 +6708,7 @@ For example, shut down ACP client."
                                   :existing-only t))
                 (buffer-live-p viewport-buffer))
       (kill-buffer viewport-buffer))
+    (agent-shell-subagents--kill-buffers (agent-shell--state))
     ;; Last, so the agent is gone before its working directory can be.
     (when (and agent-shell--pending-directory-cleanup
                (file-directory-p agent-shell--pending-directory-cleanup))
@@ -5731,6 +6732,10 @@ For example, shut down ACP client."
               ((timerp timer)))
     (cancel-timer timer)
     (map-put! (agent-shell--state) :out-of-turn-timer nil))
+  ;; Batched text is dropped with its timer: the shell is going away.
+  (when (map-elt (agent-shell--state) :stream-render-timer)
+    (agent-shell--cancel-stream-render-timer (agent-shell--state))
+    (map-put! (agent-shell--state) :stream-render-pending nil))
   (agent-shell-heartbeat-stop
    :heartbeat (map-elt (agent-shell--state) :heartbeat)))
 
@@ -5886,6 +6891,8 @@ Should return a propertized string or nil.
 
 STATUS is one of: \"pending\", \"in_progress\", \"completed\", \"failed\".
 See URL `https://agentclientprotocol.com/protocol/schema#toolcallstatus'.
+A failed tool call that never ran is passed as \"interrupted\" or
+\"rejected\" instead, see `agent-shell--tool-call-display-status'.
 
 KIND is the tool call kind string (e.g. \"read\", \"edit\", \"execute\") or nil.
 See URL `https://agentclientprotocol.com/protocol/tool-calls'.
@@ -5956,17 +6963,47 @@ must end at a word boundary in LONG, so \"Read\" does not match
          (or (= (length short) (length long))
              (not (eq (char-syntax (aref long (length short))) ?w))))))
 
+(defvar-local agent-shell--display-width nil
+  "Body width of the window this shell's text was last read in.
+
+Recorded by `agent-shell--display-width' while the shell or its
+viewport is on screen, and used while neither is.")
+
+(defun agent-shell--display-width (buffer)
+  "Return the body width of the window BUFFER's rendered text is read in.
+
+Prefers a window showing BUFFER itself, then one showing BUFFER's
+viewport, whose page mirrors BUFFER's rendered text
+\(see `agent-shell-viewport--initialize'), and records that width.
+With neither showing -- say, both sit in another workspace -- returns
+the width last recorded, else 80.
+
+Never measures some other window: the selected or first window on the
+frame is unrelated to where the text is read, and can be far narrower
+or wider.  Measuring by it would cut the text to that width -- not just
+for display, but for good, since the text is rendered once and copied
+around after."
+  (if-let* (((buffer-live-p buffer))
+            (window (or (get-buffer-window buffer t)
+                        (when-let* ((viewport (agent-shell-viewport--buffer
+                                               :shell-buffer buffer :existing-only t)))
+                          (get-buffer-window viewport t)))))
+      (setf (buffer-local-value 'agent-shell--display-width buffer)
+            (window-body-width window))
+    (or (and (buffer-live-p buffer)
+             (buffer-local-value 'agent-shell--display-width buffer))
+        80)))
+
 (cl-defun agent-shell--fit-to-window-line (&key text buffer reserved)
   "Return TEXT ellipsized to fit on one line of BUFFER's window.
 
 RESERVED is the number of columns already taken on that line.  BUFFER
-displayed in no window is measured against the selected frame instead.
+displayed in no window is measured where its text is read instead (see
+`agent-shell--display-width').
 
 \"cd /tmp && make test\" with 10 columns to spare -> \"cd /tmp &…\""
   (when-let* ((text)
-              (available (- (window-body-width
-                             (or (and buffer (get-buffer-window buffer t))
-                                 (frame-first-window)))
+              (available (- (agent-shell--display-width buffer)
                             (or reserved 0))))
     (if (> (string-width text) available)
         (truncate-string-to-width text (max available 1) nil nil "…")
@@ -5993,7 +7030,7 @@ For example, the \"(10 - 20)\" in \"file.el (10 - 20)\" is dimmed."
 Returns propertized labels in :status and :title propertized."
   (when-let* ((tool-call (map-nested-elt state `(:tool-calls ,tool-call-id))))
     (let* ((status (agent-shell--make-status-kind-label
-                    :status (map-elt tool-call :status)
+                    :status (agent-shell--tool-call-display-status tool-call)
                     ;; A call carrying a questionnaire is a question,
                     ;; whatever kind the agent gave it: those bridged from
                     ;; an ask-the-user tool arrive as the catch-all "other".
@@ -6033,8 +7070,9 @@ Returns propertized labels in :status and :title propertized."
                               (agent-shell--fit-to-window-line
                                :text (agent-shell--first-line (map-elt tool-call :title))
                                :buffer (map-elt state :buffer)
-                               ;; Indicator, separator and group indent.
-                               :reserved (+ (string-width (or status "")) 5)))))
+                               ;; Indicator, separator, group indent and
+                               ;; continuation marker when fringes are absent.
+                               :reserved (+ (string-width (or status "")) 6)))))
            ;; Append a "+N -M" diff summary to edit titles.
            (stats (agent-shell--format-diffs-line-stats (map-elt tool-call :diffs)))
            (label (cond ((and title description
@@ -6088,6 +7126,1235 @@ a `status' key and a `content' or `step' key."
                      (map-elt entry 'step))))
      :separator " "
      :joiner "\n"))))
+
+(defun agent-shell--plan-content-text (source)
+  "Return SOURCE's plan text stripped of status decoration.
+
+SOURCE has the shape `agent-shell--format-plan' accepts: a string, or a
+sequence of alists with a `content' or `step' key.  Used to compare a
+tool call's raw markdown plan against a native `plan' sessionUpdate's
+step entries for equivalence, independent of how each is formatted for
+display."
+  (cond
+   ((stringp source) (string-trim source))
+   ((or (vectorp source) (listp source))
+    (string-trim
+     (mapconcat (lambda (entry)
+                  (or (map-elt entry 'content) (map-elt entry 'step) ""))
+                source "\n")))
+   (t "")))
+
+(defun agent-shell--subagent-block-id (subagent-session-id)
+  "Return the fragment block id for SUBAGENT-SESSION-ID."
+  (format "subagent-%s" subagent-session-id))
+
+(defun agent-shell--async-task-block-id (async-task-id)
+  "Return the fragment block id for ASYNC-TASK-ID."
+  (format "async-task-%s" async-task-id))
+
+(cl-defun agent-shell--render-tracked-work (&key state block-id status name body expanded)
+  "Render tracked work as a fragment keyed by BLOCK-ID in STATE's shell.
+
+STATUS picks the status icon, NAME is the heading beside it, and BODY the
+text under it.  EXPANDED is the initial fold state.
+
+Background tasks report a spawn and then a stream of updates, and every
+one of those redraws the same card: keying on BLOCK-ID is what makes an
+update replace the previous draw rather than stack another card.  The
+notification branches that do this differ only in the four values above,
+so the shape lives here rather than in each of them.
+
+Native subagents used to render this way too.  They now get a row and
+a buffer of their own instead (see `agent-shell--render-subagent-row'),
+because unlike a background task, a subagent produces content of its own
+that has to live somewhere.  This is now async tasks only, so the kind
+tag is hardcoded to \"background\" -- what tells this apart from an
+ordinary tool call's `✓ Read foo.el' at a glance -- and NAME gets its
+own `agent-shell-async-task-name' face rather than sharing the generic
+section-heading one."
+  (agent-shell--update-fragment
+   :state state
+   :block-id block-id
+   :label-left (format "%s %s"
+                       (agent-shell--make-status-kind-label :status status :kind "background")
+                       (propertize name 'font-lock-face 'agent-shell-async-task-name))
+   :body body
+   :expanded expanded))
+
+(defun agent-shell--plan-signal-new-p (state block-id text)
+  "Return non-nil the first time TEXT is recorded for BLOCK-ID this turn.
+
+Return nil (and record nothing) when some *other* block already recorded
+the same TEXT in STATE's current turn (keyed by `:request-count'),
+meaning it is an equivalent plan already visible to the user under a
+different heading -- see `agent-shell--plan-content-text'.  Recording
+under BLOCK-ID, not just TEXT, lets the same signal keep updating its own
+block across a turn (e.g. native step-status progress, where BLOCK-ID is
+always \"plan\") without ever comparing itself against its own prior
+value.  A blank TEXT is never recorded or treated as a duplicate."
+  (agent-shell--ensure-state-key state :plan-signals)
+  (let* ((turn-key (map-elt state :request-count))
+         (turn-entries (map-elt (map-elt state :plan-signals) turn-key))
+         (duplicate (seq-some (lambda (entry)
+                                 (and (not (equal (car entry) block-id))
+                                      (equal (cdr entry) text)))
+                               turn-entries)))
+    (unless (or duplicate (string-empty-p text))
+      (map-put! state :plan-signals
+                (cons (cons turn-key (cons (cons block-id text)
+                                            (assoc-delete-all block-id turn-entries)))
+                      (assoc-delete-all turn-key (map-elt state :plan-signals)))))
+    (not duplicate)))
+
+(defun agent-shell--save-native-subagent (state subagent-session-id name task)
+  "Record SUBAGENT-SESSION-ID's NAME and TASK in STATE's registry.
+Called on a subagent's first lifecycle notification (see
+`agent-shell--on-subagent-update'); later ones look it up by
+SUBAGENT-SESSION-ID.
+
+`:namespace-id' pins the fragment namespace the subagent's row and
+everything in its buffer live in, and `:parent' records the session
+that spawned it (see `agent-shell--subagent-row-at').  Both are settled
+here, at spawn, because a subagent outlives the turn that started it:
+deriving either from the root's turn state at render time moves the
+row's address mid-flight, and the next update then draws a second row
+beside the first instead of updating it."
+  (agent-shell--ensure-state-key state :native-subagents)
+  (map-put! state :native-subagents
+            (cons (cons subagent-session-id
+                        (list (cons :name name)
+                              (cons :task task)
+                              (cons :parent (agent-shell--activity-group-session-key))
+                              (cons :namespace-id (or (agent-shell--fragment-namespace-id state)
+                                                      (map-elt state :request-count)))
+                              (cons :spawned-at (current-time))))
+                  (map-elt state :native-subagents))))
+
+(defun agent-shell--native-subagent (state subagent-session-id)
+  "Return the alist STATE records for SUBAGENT-SESSION-ID, or nil.
+Carries `:name', `:task', `:parent', `:namespace-id', `:spawned-at' and,
+once they are known, `:state' and `:transcript-file'."
+  (map-elt (map-elt state :native-subagents) subagent-session-id))
+
+(defun agent-shell--update-native-subagent (state subagent-session-id fields)
+  "Merge FIELDS, an alist, into SUBAGENT-SESSION-ID's record in STATE.
+
+No-op for a subagent no `subagent_update' registered in STATE.  The record is
+replaced rather than edited, so a caller holding the previous one keeps
+seeing what it read.
+
+  (agent-shell--update-native-subagent state \"child\" \='((:state . \"completed\")))"
+  (when-let* ((subagent (agent-shell--native-subagent state subagent-session-id)))
+    (setf (map-elt (map-elt state :native-subagents) subagent-session-id)
+          (map-merge 'alist subagent fields))))
+
+(defun agent-shell--start-subagent-transcript (state subagent-session-id)
+  "Give SUBAGENT-SESSION-ID in STATE a transcript of its own and log its spawn.
+
+The file sits beside its parent's (see
+`agent-shell-subagents--transcript-file-path'), and the parent's
+transcript gets an entry naming the subagent, its task and a link to
+the file.  The parent is whichever session is dispatching, whose file
+`agent-shell--on-notification' has bound `agent-shell--transcript-file'
+to, so a nested subagent's spawn is logged in the subagent that spawned
+it.
+
+No-op when transcripts are off."
+  (when-let* ((parent-file agent-shell--transcript-file)
+              (subagent (agent-shell--native-subagent state subagent-session-id)))
+    (let* ((parent (map-elt subagent :parent))
+           (task (agent-shell--indent-markdown-headers (or (map-elt subagent :task) "")))
+           (file (agent-shell-subagents--transcript-file-path
+                  :parent-file parent-file
+                  :parent-is-subagent (stringp parent)
+                  :name (map-elt subagent :name)
+                  :session-id subagent-session-id)))
+      (condition-case err
+          (progn
+            (make-directory (file-name-directory file) t)
+            (unless (file-exists-p file)
+              (write-region (agent-shell-subagents--transcript-header
+                             :name (map-elt subagent :name)
+                             :task task
+                             :session-id subagent-session-id
+                             :parent-session-id (if (stringp parent)
+                                                    parent
+                                                  (map-nested-elt state '(:session :id)))
+                             :parent-file parent-file
+                             :file file)
+                            nil file nil 'no-message))
+            (agent-shell--update-native-subagent
+             state subagent-session-id (list (cons :transcript-file file))))
+        (error
+         (message "Failed to initialize subagent transcript: %S" err)
+         (setq file nil)))
+      (agent-shell--append-transcript
+       :text (agent-shell-subagents--transcript-spawn-entry
+              :name (map-elt subagent :name)
+              :task task
+              :file file
+              :parent-file parent-file)
+       :file-path parent-file))))
+
+(defun agent-shell--log-subagent-state (state subagent-session-id subagent-state)
+  "Log SUBAGENT-SESSION-ID reaching SUBAGENT-STATE in both transcripts.
+
+The subagent is looked up in STATE.  The parent's transcript (the
+dispatching session's, see `agent-shell--start-subagent-transcript')
+says the subagent it spawned is done, and the subagent's own file ends
+with the same entry."
+  (when-let* ((subagent (agent-shell--native-subagent state subagent-session-id))
+              (entry (agent-shell-subagents--transcript-state-entry
+                      :name (map-elt subagent :name)
+                      :state subagent-state)))
+    (agent-shell--append-transcript :text entry :file-path agent-shell--transcript-file)
+    (agent-shell--append-transcript :text entry
+                                    :file-path (map-elt subagent :transcript-file))))
+
+(defun agent-shell--log-subagent-error (state subagent-session-id message)
+  "Log the failure MESSAGE of STATE's SUBAGENT-SESSION-ID in both transcripts.
+Written apart from the state entry, as the message can arrive after the
+subagent already ended (see `agent-shell--on-subagent-update')."
+  (when-let* ((subagent (agent-shell--native-subagent state subagent-session-id))
+              (entry (agent-shell-subagents--transcript-error-entry
+                      :name (map-elt subagent :name)
+                      :message message)))
+    (agent-shell--append-transcript :text entry :file-path agent-shell--transcript-file)
+    (agent-shell--append-transcript :text entry
+                                    :file-path (map-elt subagent :transcript-file))))
+
+(defun agent-shell--subagent-rfd-state (work-state)
+  "Return the subagent state string that WORK-STATE stands for, or nil.
+
+WORK-STATE is the `state' of a subagents RFD `subagent_update', an
+object such as ((state . \"idle\") (stopReason . \"end_turn\")).  Rows
+and transcripts render state strings, so map onto them:
+\"running\" and \"requires_action\" are \"running\" (a pending
+permission request already shows in the row), and \"idle\" is
+\"cancelled\", \"failed\" or \"completed\" by its `stopReason'.  An
+idle without one is \"disconnected\": claude-agent-acp saw the work
+end, but neither a cancel nor a failure.  So is \"unknown\", which it
+sends for a child it can no longer observe (`rfdEndState').  Nil when
+WORK-STATE is nil, as for an ancestor announced after a reload.
+
+  (agent-shell--subagent-rfd-state \='((state . \"idle\") (stopReason . \"error\")))
+  ;; => \"failed\""
+  (pcase (map-elt work-state 'state)
+    ((or "running" "requires_action") "running")
+    ("unknown" "disconnected")
+    ("idle" (pcase (map-elt work-state 'stopReason)
+              ("cancelled" "cancelled")
+              ("error" "failed")
+              ('nil "disconnected")
+              (_ "completed")))))
+
+(cl-defun agent-shell--on-session-message (&key state update)
+  "Render UPDATE, a subagents RFD `session_message', in STATE.
+
+claude-agent-acp sends a child's prompt and each SendMessage message to
+it as a `session_message' on the child's session, which
+`agent-shell--on-notification' has bound as the dispatching subagent.
+It renders in the child's buffer like a replayed prompt, and goes to
+the child's transcript.  For a session nobody announced, both are the
+shell's.  Its `messageId' keys the fragment, so a message
+sent again updates the one already shown.
+
+Two more arrive on the parent, in place of the Agent call that launched
+the child: the prompt as the parent sent it, which carries
+`recipientMessageId', and the child's answer or hand-back, sent by one
+of this session's children.  Both go under the child's row, which
+stands for the Agent call (see `agent-shell--render-subagent-row').  A
+prompt to a child with no row renders on its own as \"To NAME\", folded
+like the tool call it replaces."
+  (let* ((text (mapconcat (lambda (block)
+                            (or (map-elt block 'text)
+                                (format "[%s]" (or (map-elt block 'type) "unknown"))))
+                          (append (map-elt update 'content) nil)
+                          ""))
+         (sender (map-elt update 'senderSessionId))
+         (sending-child (agent-shell--native-subagent state sender))
+         (recipient (map-elt update 'recipientSessionId))
+         (outgoing (map-elt update 'recipientMessageId))
+         (reply (and (not outgoing)
+                     sending-child
+                     (equal (map-elt sending-child :parent)
+                            (agent-shell--activity-group-session-key))))
+         (label (cond
+                 (outgoing
+                  (format "To %s" (or (map-elt (agent-shell--native-subagent
+                                                state recipient)
+                                               :name)
+                                      recipient)))
+                 (reply
+                  (format "Reply from %s" (or (map-elt sending-child :name) sender)))
+                 (t "Prompt")))
+         (child (cond (reply sender)
+                      ((and outgoing (agent-shell--subagent-row-at state recipient))
+                       recipient))))
+    (agent-shell--append-transcript
+     :text (format "\n\n## %s (%s)\n\n%s\n\n"
+                   label
+                   (format-time-string "%F %T")
+                   (agent-shell--indent-markdown-headers text))
+     :file-path agent-shell--transcript-file)
+    (cond
+     (child
+      (agent-shell--update-native-subagent
+       state child
+       (if reply
+           (list (cons :replies
+                       (append (assoc-delete-all
+                                (map-elt update 'messageId)
+                                (copy-sequence
+                                 (map-elt (agent-shell--native-subagent state child)
+                                          :replies)))
+                               (list (cons (map-elt update 'messageId) text)))))
+         (list (cons :prompt text))))
+      (agent-shell--render-subagent-row state child))
+     (t
+      (agent-shell--update-fragment
+       :state state
+       :block-id (format "session-message-%s" (map-elt update 'messageId))
+       :label-left (propertize label 'font-lock-face 'agent-shell-section-heading)
+       :body text
+       :expanded (or (not outgoing) agent-shell-tool-use-expand-by-default))))))
+
+(defun agent-shell--replayed-unannounced-subagent-end-p (state subagent-session-id update)
+  "Return non-nil when UPDATE replays the end of a subagent STATE never saw.
+
+claude-agent-acp's `session/load' replay sends every child's end state
+after the last turn, and after the load response each child's current
+state once more.  A restore that replays only some turns (see
+`agent-shell-session-restore-verbosity') can drop the turn that
+announced SUBAGENT-SESSION-ID, and its end is then no spawn: it carries
+neither name nor task and would draw a nameless row.  The post-load
+update arrives with no request in flight, so this keys on the update
+itself rather than on an active load: a live spawn announces itself
+running first."
+  (and (not (agent-shell--native-subagent state subagent-session-id))
+       (member (agent-shell--subagent-rfd-state (map-elt update 'state))
+               agent-shell--native-subagent-terminal-states)
+       (or (seq-find (lambda (request)
+                       (equal (map-elt request :method) "session/load"))
+                     (map-elt state :active-requests))
+           (not (or (map-elt update 'title) (map-elt update 'description))))))
+
+(cl-defun agent-shell--on-subagent-update (&key state subagent-session-id update)
+  "Apply UPDATE, a subagent lifecycle `session/update', to STATE.
+
+UPDATE is the notification's `update' object for SUBAGENT-SESSION-ID, a
+subagents RFD `subagent_update'.  Its `title' and `description' become
+the subagent's name and task, and its `state' object a state string (see
+`agent-shell--subagent-rfd-state').  Every field is optional, an omitted
+one leaving what is known alone.
+
+Two more are recorded: a `capabilities' naming `cancel' lets the user
+stop this one subagent (see `agent-shell--send-subagent-cancel');
+claude-agent-acp sends it on the announce only.  An update that carries
+`capabilities' replaces it, so a `null' one, as claude-agent-acp sends
+with an `unknown' state for a child it forgot at a reset, takes the
+stop away; one that omits the field keeps it.  A failed state's
+`error.message' is the failure's text, shown in the row; it can come in
+a later update than the failure itself.
+
+The first sighting of a subagent registers it, gives it a transcript
+and a buffer, and draws its row.  Later ones update the row in place.
+A terminal state retires it.  A child that went idle can run again: a
+later non-terminal state makes it running once more.
+
+  (agent-shell--on-subagent-update
+   :state state :subagent-session-id \"child\"
+   :update \='((sessionUpdate . \"subagent_update\")
+             (sessionId . \"child\")
+             (state (state . \"idle\") (stopReason . \"end_turn\"))))"
+  (when (and subagent-session-id
+             (not (agent-shell--replayed-unannounced-subagent-end-p
+                   state subagent-session-id update)))
+    (let* ((subagent-state (agent-shell--subagent-rfd-state (map-elt update 'state)))
+           (name (map-elt update 'title))
+           (task (map-elt update 'description))
+           ;; `{cancel: {}}': acp.el decodes the empty object as nil.
+           (can-cancel (and (assq 'cancel (map-elt update 'capabilities)) t))
+           (error-message (map-nested-elt update '(state error message)))
+           (new-error (and error-message
+                           (not (equal error-message
+                                       (map-elt (agent-shell--native-subagent
+                                                 state subagent-session-id)
+                                                :error))))))
+      (unless (agent-shell--native-subagent state subagent-session-id)
+        (agent-shell--save-native-subagent state subagent-session-id name task)
+        (agent-shell--start-subagent-transcript state subagent-session-id)
+        (agent-shell--start-subagent-buffer state subagent-session-id)
+        ;; A subagent spawning one of its own is what it is doing now.
+        ;; Its row is relabelled along with the new one's, below.
+        (agent-shell--note-subagent-activity
+         state `((:kind . subagent) (:id . ,subagent-session-id)
+                 (:block-id . ,(agent-shell--subagent-block-id subagent-session-id)))))
+      (agent-shell--update-native-subagent
+       state subagent-session-id
+       (seq-filter #'cdr
+                   (list (cons :name name)
+                         (cons :task task)
+                         (cons :state subagent-state)
+                         ;; The RFD state itself, which tells waiting
+                         ;; from running (see `agent-shell--child-states').
+                         (cons :work-state (map-nested-elt update '(state state)))
+                         (cons :can-cancel can-cancel)
+                         (cons :error error-message))))
+      ;; A `capabilities' that names no `cancel' (null or `{}', both
+      ;; decoded as nil) clears the stop, which the filter above keeps.
+      (when (and (assq 'capabilities update) (not can-cancel))
+        (agent-shell--update-native-subagent
+         state subagent-session-id (list (cons :can-cancel nil))))
+      ;; A SendMessage ran an idle child again.  The summary kept at
+      ;; retirement would otherwise stand in for its new work.
+      (when (and subagent-state
+                 (not (member subagent-state agent-shell--native-subagent-terminal-states))
+                 (map-elt (agent-shell--native-subagent state subagent-session-id)
+                          :ended-at))
+        (agent-shell--update-native-subagent
+         state subagent-session-id
+         (list (cons :ended-at nil) (cons :summary nil) (cons :tool-count nil)
+               (cons :error nil)))
+        ;; One a restore replayed was registered with no transcript file.
+        (unless (map-elt (agent-shell--native-subagent state subagent-session-id)
+                         :transcript-file)
+          (agent-shell--start-subagent-transcript state subagent-session-id)))
+      (when (and (member subagent-state agent-shell--native-subagent-terminal-states)
+                 (not (map-elt (agent-shell--native-subagent state subagent-session-id)
+                               :ended-at)))
+        (agent-shell--update-native-subagent
+         state subagent-session-id (list (cons :ended-at (current-time))))
+        (agent-shell--log-subagent-state state subagent-session-id subagent-state)
+        (agent-shell--retire-subagent state subagent-session-id)
+        ;; Nothing more streams into its buffer, so markup held back for
+        ;; a following chunk (a trailing image or list item) can render
+        ;; now.  The root's turn ending only does this for its own buffer.
+        ;; Its last chunks may still be batched; render them first.
+        (agent-shell--flush-stream-render state)
+        (when-let* ((buffer (agent-shell-subagents--buffer
+                             :state state :session-id subagent-session-id)))
+          (with-current-buffer buffer
+            (agent-shell--render-deferred-markup))))
+      ;; After the state entry it explains, whether it came with the
+      ;; failure or late (claude-agent-acp's `supplyError').
+      (when new-error
+        (agent-shell--log-subagent-error state subagent-session-id error-message))
+      (agent-shell--render-subagent-row state subagent-session-id)
+      ;; A nested subagent may be what its spawner did last, which its
+      ;; spawner's row reads with this one's state.
+      (when-let* ((parent (map-elt (agent-shell--native-subagent state subagent-session-id)
+                                   :parent))
+                  ((stringp parent))
+                  ((equal (map-nested-elt (agent-shell--native-subagent state parent)
+                                          '(:activity :id))
+                          subagent-session-id))
+                  (parent-row (agent-shell--subagent-row-at state parent)))
+        (agent-shell--refresh-subagent-row state parent-row)))))
+
+(defun agent-shell--subagent-row-at (state subagent-session-id)
+  "Return the row that stands for SUBAGENT-SESSION-ID in STATE.
+
+A subagent is drawn in two places.  Its own content goes to a buffer of
+its own (see `agent-shell-subagents--buffer'), and the session that
+spawned it shows a one-line row where the spawn happened, updating as
+the subagent works and recording how it ended.  The row is an alist of
+`:block-id', `:namespace-id', `:name', `:state', `:parent' and
+`:session-id'.  Nil for a session no `subagent_update' registered.
+
+`:block-id' doubles as the group every tool call of the subagent is
+filed under, which is what the row's summary counts and what keeps
+those tool calls alive past the root's turn (see
+`agent-shell--forget-turn-tool-calls').
+
+  (agent-shell--subagent-row-at state \"child\")
+  ;; => ((:block-id . \"subagent-child\") (:namespace-id . 1)
+  ;;     (:name . \"Researcher\") (:state) (:parent . :root)
+  ;;     (:session-id . \"child\"))"
+  (when-let* ((subagent (agent-shell--native-subagent state subagent-session-id)))
+    (list (cons :block-id (agent-shell--subagent-block-id subagent-session-id))
+          (cons :namespace-id (map-elt subagent :namespace-id))
+          (cons :name (map-elt subagent :name))
+          (cons :state (map-elt subagent :state))
+          (cons :parent (map-elt subagent :parent))
+          (cons :session-id subagent-session-id))))
+
+(defun agent-shell--subagent-row (state)
+  "Return STATE's row for the currently dispatching subagent, or nil.
+Nil while the root session is dispatching.  See
+`agent-shell--subagent-group' for what binds the dispatching session and
+`agent-shell--subagent-row-at' for the row's shape."
+  (when-let* ((session-id (car-safe agent-shell--subagent-group)))
+    (agent-shell--subagent-row-at state session-id)))
+
+(defun agent-shell--subagent-target-buffer (state)
+  "Return the buffer the dispatching subagent's fragments go to in STATE.
+Nil while the root session is dispatching, whose fragments go to the
+shell.  Makes the subagent's buffer again if the user killed it."
+  (when-let* ((session-id (car-safe agent-shell--subagent-group)))
+    (agent-shell-subagents--buffer :state state :session-id session-id :create t)))
+
+(defun agent-shell--session-subagent-group (state session-id)
+  "Return the `agent-shell--subagent-group' value for SESSION-ID in STATE.
+Nil for the root session and for a session no `subagent_update'
+registered.
+
+  (agent-shell--session-subagent-group state \"child\")
+  ;; => (\"child\" (:name . \"Researcher\") ...)"
+  (when-let* ((session-id)
+              ((not (equal session-id (map-nested-elt state '(:session :id)))))
+              (subagent (agent-shell--native-subagent state session-id)))
+    (cons session-id subagent)))
+
+(defun agent-shell--fragment-namespace-id (state)
+  "Return the fragment namespace the dispatching session renders into.
+
+For streamed messages, which must not coalesce with the previous turn's
+answer.  Activity fragments instead share their group's request namespace
+and start a new run at a turn boundary.  Nil means the default applies,
+which is STATE's `:request-count'.
+
+A native subagent's content goes to the namespace pinned on its row at
+spawn, so its fragments keep one address for as long as it runs: across
+the `end_turn' of the turn that spawned it, and across any turn the user
+starts while it is still working.  Root content keeps the turn-scoped
+rule -- the current request's namespace, or a dedicated `out-of-turn'
+one when no request is in flight, so a late update forms its own
+fragment instead of coalescing into the previous turn's last one."
+  (or (map-elt (agent-shell--subagent-row state) :namespace-id)
+      (unless (agent-shell--active-requests-p state)
+        "out-of-turn")))
+
+(defun agent-shell--latest-page-namespace-p (state namespace-id)
+  "Return non-nil when NAMESPACE-ID's fragments belong to STATE's latest page.
+
+The viewport mirrors live fragments into itself only while it shows the
+latest interaction, so a fragment addressed to an earlier turn must not
+be mirrored there.  A subagent's row updating after the user has moved
+past the turn that spawned it is what makes this reachable: the row
+stays pinned to that turn (see `agent-shell--fragment-namespace-id')
+while the viewport has moved on.  Nothing is lost by skipping the
+mirror -- paging back to that interaction re-reads it from the shell
+buffer."
+  (or (equal namespace-id "out-of-turn")
+      (equal namespace-id (map-elt state :request-count))))
+
+(defun agent-shell--subagent-summary (state row)
+  "Return what ROW's subagent has done so far in STATE, or nil.
+
+The same summary an activity group header carries (see
+`agent-shell--activity-group-descriptive-text'), e.g. \"Read 2 files\",
+since a subagent's tool calls form one group.  Once the subagent is done
+its tool calls are released (see `agent-shell--retire-subagent'), so
+the summary taken then is kept on its registry entry and read back."
+  (let ((block-id (map-elt row :block-id)))
+    (or (map-elt (agent-shell--native-subagent state (map-elt row :session-id))
+                 :summary)
+        (agent-shell--activity-group-descriptive-text
+         :members (agent-shell--group-tool-calls :state state :group-id block-id)
+         :thought (agent-shell--group-has-thought-p state block-id)))))
+
+(defun agent-shell--subagent-activity-pending-p (state activity)
+  "Return non-nil when ACTIVITY in STATE is a permission request not yet answered."
+  (and (eq (map-elt activity :kind) 'permission)
+       (map-nested-elt state (list :tool-calls (map-elt activity :id)
+                                   :permission-request-id))))
+
+(defun agent-shell--note-subagent-activity (state activity)
+  "Record ACTIVITY as what STATE's dispatching subagent did last.
+
+ACTIVITY is an alist of `:kind' -- `tool', `permission', `thought',
+`message', `plan' or `subagent' --, the `:block-id' of the fragment
+showing it in the subagent's buffer, an `:id' for a tool call
+\(`tool' and `permission') or a nested subagent's session, and a
+`:text' for a plan.  `agent-shell--subagent-activity-label' reads it.
+
+A permission request not yet answered stays the latest activity: the
+subagent is stalled on it, which matters more than anything else it
+streams in the meantime.  A finished subagent records nothing, its
+summary saying what it did.
+
+Return non-nil when the activity changed, so the row's label needs
+redrawing.  A message or thought streaming in chunks records the same
+activity on every chunk, which costs no redraw."
+  (when-let* ((row (agent-shell--subagent-row state))
+              (session-id (map-elt row :session-id))
+              (subagent (agent-shell--native-subagent state session-id))
+              ((not (map-elt subagent :ended-at)))
+              (current (or (map-elt subagent :activity) '((:kind))))
+              ((not (equal current activity)))
+              ((or (eq (map-elt activity :kind) 'permission)
+                   (not (agent-shell--subagent-activity-pending-p state current)))))
+    (agent-shell--update-native-subagent
+     state session-id (list (cons :activity activity)))
+    t))
+
+(defun agent-shell--subagent-activity-label (state activity)
+  "Return a short label for a subagent's latest ACTIVITY in STATE, or nil.
+
+See `agent-shell--note-subagent-activity' for ACTIVITY's shape.  Read at
+render time, so a tool call's title, which a later update may make more
+descriptive, stays current.  A tool call's title is cut to its first
+line; where it shows decides how much more to cut.  It carries no
+status icon: the row it sits in already starts
+with the subagent's own.  So it is shown only while it runs, the way a
+nested subagent is: once done, the summary beside it counts it.
+
+  (agent-shell--subagent-activity-label state \\='((:kind . thought)))
+  ;; => \"Thinking\""
+  (pcase (map-elt activity :kind)
+    ((or 'tool 'permission)
+     (when-let* ((tool-call (map-nested-elt state (list :tool-calls (map-elt activity :id))))
+                 (title (agent-shell--first-line
+                         (agent-shell--shorten-paths (map-elt tool-call :title)))))
+       (cond ((agent-shell--subagent-activity-pending-p state activity)
+              (concat (propertize "Needs approval:" 'font-lock-face 'agent-shell-warning)
+                      " " title))
+             ((not (member (map-elt tool-call :status) '("completed" "failed")))
+              title))))
+    ('thought (propertize "Thinking" 'font-lock-face 'agent-shell-secondary))
+    ('message (propertize "Writing" 'font-lock-face 'agent-shell-secondary))
+    ('plan (propertize (map-elt activity :text) 'font-lock-face 'agent-shell-secondary))
+    ('subagent
+     (when-let* ((nested (agent-shell--subagent-row-at state (map-elt activity :id)))
+                 ((not (map-elt (agent-shell--native-subagent state (map-elt activity :id))
+                                :ended-at))))
+       (string-join (delq nil (list (propertize "Subagent" 'font-lock-face
+                                                'agent-shell-secondary)
+                                    (agent-shell--subagent-name-label nested)))
+                    " ")))))
+
+(defun agent-shell--subagent-latest-activity-label (state session-id)
+  "Return SESSION-ID's latest activity label in STATE, or nil once it is done."
+  (when-let* ((subagent (agent-shell--native-subagent state session-id))
+              ((not (map-elt subagent :ended-at)))
+              (activity (map-elt subagent :activity)))
+    (agent-shell--subagent-activity-label state activity)))
+
+(defun agent-shell--plan-progress-text (entries)
+  "Return how far plan ENTRIES have got, e.g. \"Plan 1/2\".
+Just \"Plan\" for a plan given as text, which has no steps to count."
+  (if (or (vectorp entries) (consp entries))
+      (format "Plan %d/%d"
+              (seq-count (lambda (entry) (equal (map-elt entry 'status) "completed"))
+                         entries)
+              (length entries))
+    "Plan"))
+
+(defun agent-shell--subagent-row-width (state row)
+  "Return the columns ROW has in STATE's narrowest window showing it, or nil.
+
+ROW renders where its subagent was spawned: the shell, mirrored in its
+viewport, or the spawning subagent's buffer.  Nil when no window shows
+any of them."
+  (let* ((parent (map-elt row :parent))
+         (buffers (if (stringp parent)
+                      (list (map-elt (agent-shell--native-subagent state parent) :buffer))
+                    (list (map-elt state :buffer)
+                          (when (buffer-live-p (map-elt state :buffer))
+                            (agent-shell-viewport--buffer
+                             :shell-buffer (map-elt state :buffer) :existing-only t)))))
+         (windows (seq-mapcat (lambda (buffer)
+                                (when (buffer-live-p buffer)
+                                  (get-buffer-window-list buffer nil t)))
+                              buffers)))
+    (when windows
+      (apply #'min (mapcar #'window-body-width windows)))))
+
+(defun agent-shell--subagent-row-label (state row)
+  "Return ROW's label in STATE.
+
+Reads as the subagent's status, a \"Subagent\" kind tag, and name
+followed by what it has done so far and, while it runs, what it did
+last, e.g. `◔ Subagent Researcher Read 2 files · Grep bar'.  The
+name opens the subagent's buffer; the rest of the label folds the row.
+The kind tag is what tells this apart from an ordinary tool call's `◔ Read
+foo.el' at a glance -- both otherwise share the same status icon.
+
+The latest activity is cut to keep the row on one line in the narrowest
+window showing it (see `agent-shell--subagent-row-width'), or 80
+columns when none does, and left out when too little room is left.  It
+changes on every tool call, and a row wrapping with it would change
+height each time, reflowing everything below.  A window narrowed later
+wraps the row until its next update."
+  (let* ((base (string-join
+                (seq-remove #'null
+                            (list (agent-shell--make-status-kind-label
+                                   :status (or (map-elt row :state) "running")
+                                   :kind "subagent")
+                                  (agent-shell--subagent-name-link state row)
+                                  (when-let* ((summary (agent-shell--subagent-summary state row)))
+                                    (propertize summary 'font-lock-face
+                                                'agent-shell-secondary))))
+                " "))
+         (separator (propertize " · " 'font-lock-face 'agent-shell-secondary))
+         ;; The fold indicator in front, and a column to spare, as a
+         ;; terminal continues a line that fills its last one.
+         (room (- (or (agent-shell--subagent-row-width state row) 80)
+                  3 (string-width base) (string-width separator)))
+         (activity (when (>= room 10)
+                     (when-let* ((activity (agent-shell--subagent-latest-activity-label
+                                            state (map-elt row :session-id))))
+                       (truncate-string-to-width activity room nil nil "…")))))
+    (if activity
+        (concat base separator activity)
+      base)))
+
+(defun agent-shell--call-in-subagent-parent (state row function)
+  "Call FUNCTION as the session in STATE that spawned ROW's subagent.
+
+The row lives where its spawn notification rendered: in the shell for a
+subagent the root spawned, or in the spawning subagent's own buffer for
+a nested one (see `agent-shell--update-fragment').  Binding
+`agent-shell--subagent-group' to that session sends every write FUNCTION
+makes to the row's own buffer, whichever session triggered it."
+  (let ((agent-shell--subagent-group
+         (when (stringp (map-elt row :parent))
+           (agent-shell--session-subagent-group state (map-elt row :parent)))))
+    (funcall function)))
+
+(defun agent-shell--render-subagent-row (state subagent-session-id)
+  "Render SUBAGENT-SESSION-ID's row in STATE, task and all.
+
+Every `subagent_update' renders through here, so a lifecycle report
+updates the row already drawn rather than drawing a second one beside
+it.  That is what the pinned namespace buys: these notifications arrive
+on the parent's session, which may be several turns past the one the
+row lives in.
+
+The row stands for the Agent call that launched the subagent, so it
+folds like one (see `agent-shell-tool-use-expand-by-default').  Its
+label says who and how far along, and its body holds the task, the
+prompt the subagent was sent and its replies.  The name in the label
+opens the subagent's buffer."
+  (when-let* ((row (agent-shell--subagent-row-at state subagent-session-id)))
+    (agent-shell--call-in-subagent-parent
+     state row
+     (lambda ()
+       (agent-shell--update-fragment
+        :state state
+        :namespace-id (map-elt row :namespace-id)
+        :block-id (map-elt row :block-id)
+        :label-left (agent-shell--subagent-row-label state row)
+        :body (agent-shell--subagent-row-body
+               (agent-shell--native-subagent state subagent-session-id))
+        :expanded agent-shell-tool-use-expand-by-default)))
+    (agent-shell-subagents--changed state)))
+
+(defun agent-shell--subagent-row-body (subagent)
+  "Return the body of SUBAGENT's row: its task, prompt, replies, error.
+
+The prompt and replies are the `session_message's that replace the
+Agent call (see `agent-shell--on-session-message').  The subagent list
+shows only the task and error (see `agent-shell-subagents--body').
+
+  (agent-shell--subagent-row-body
+   \='((:task . \"Find prior art\") (:prompt . \"Look for papers\")
+     (:replies (\"toolu_1:reply\" . \"Found two\"))))
+  ;; => \"Find prior art\\n\\nPrompt\\n\\nLook for papers\\n\\nReply\\n\\nFound two\""
+  (let ((section (lambda (heading text)
+                   (concat (propertize heading 'font-lock-face
+                                       'agent-shell-section-heading)
+                           "\n\n" (string-trim text)))))
+    (string-join
+     (seq-remove
+      (lambda (part) (or (null part) (string-empty-p part)))
+      `(,(agent-shell-subagents--body (list (assq :task subagent)))
+        ,(when-let* ((prompt (map-elt subagent :prompt)))
+           (funcall section "Prompt" prompt))
+        ,@(mapcar (lambda (reply) (funcall section "Reply" (cdr reply)))
+                  (map-elt subagent :replies))
+        ,(agent-shell-subagents--body (list (assq :error subagent)))))
+     "\n\n")))
+
+(defun agent-shell--refresh-subagent-row (state row)
+  "Relabel ROW in STATE from the work its subagent has done so far.
+Leaves the row's body alone, so a subagent's tool calls streaming in
+cost a label rewrite each rather than a re-render of its task."
+  (agent-shell--call-in-subagent-parent
+   state row
+   (lambda ()
+     (agent-shell--update-fragment
+      :state state
+      :namespace-id (map-elt row :namespace-id)
+      :block-id (map-elt row :block-id)
+      :label-left (agent-shell--subagent-row-label state row))))
+  (agent-shell-subagents--changed state))
+
+(defun agent-shell--start-subagent-buffer (state subagent-session-id)
+  "Make SUBAGENT-SESSION-ID's buffer in STATE and head it with its task.
+
+Made at spawn rather than when first shown, so nothing the subagent
+streams before the user looks is lost.  The buffer stays out of sight
+until opened from the subagent's row."
+  (when-let* ((group (agent-shell--session-subagent-group state subagent-session-id)))
+    (let ((agent-shell--subagent-group group))
+      (agent-shell--update-fragment
+       :state state
+       :block-id (format "%s-task" (agent-shell--subagent-block-id subagent-session-id))
+       :label-left (propertize "Task" 'font-lock-face 'agent-shell-section-heading)
+       :body (or (map-elt (cdr group) :task) "")
+       :expanded t))))
+
+(defun agent-shell--subagent-row-block-ids (state)
+  "Return the block ids of every subagent row registered in STATE."
+  (seq-keep (lambda (entry)
+              (map-elt (agent-shell--subagent-row-at state (car entry)) :block-id))
+            (map-elt state :native-subagents)))
+
+(defun agent-shell--forget-turn-tool-calls (state)
+  "Drop the tool calls STATE no longer needs now that its turn has ended.
+
+Keep unfinished calls and their group siblings for out-of-turn updates.
+A native subagent's calls are also kept, because a subagent outlives
+the turn that spawned it -- drop
+them and the completion arriving minutes later finds no title, no kind
+and no group to rejoin, so it lands as an unlabelled row while the
+original row stays pending forever.  They are released when the
+subagent reports a terminal state (see `agent-shell--retire-subagent').
+So is a call whose command still runs in the background (see
+`agent-shell--tool-call-awaits-task-p'), whose card shows how it ends."
+  (let* ((row-block-ids (agent-shell--subagent-row-block-ids state))
+         (tool-calls (map-elt state :tool-calls))
+         (unfinished (agent-shell--unfinished-tool-calls :tool-calls tool-calls)))
+    (map-put! state :tool-calls
+              (seq-filter (lambda (pair)
+                            (or (memq pair unfinished)
+                                (member (map-elt (cdr pair) :group-id) row-block-ids)
+                                (agent-shell--tool-call-awaits-task-p state (car pair))))
+                          tool-calls))))
+
+(defun agent-shell--retire-subagent (state subagent-session-id)
+  "Release SUBAGENT-SESSION-ID's tool calls in STATE now that it is done.
+
+Called once the subagent reports a terminal state, after which nothing
+more arrives for them.  The summary they add up to is kept on the
+subagent's registry entry first, so its row reads the same once they
+are gone."
+  (when-let* ((row (agent-shell--subagent-row-at state subagent-session-id))
+              (block-id (map-elt row :block-id)))
+    (agent-shell--update-native-subagent
+     state subagent-session-id
+     (list (cons :summary (agent-shell--subagent-summary state row))
+           (cons :tool-count (length (agent-shell--group-tool-calls
+                                      :state state :group-id block-id)))
+           (cons :activity nil)))
+    (map-put! state :tool-calls
+              (seq-remove (lambda (pair)
+                            (and (equal (map-elt (cdr pair) :group-id) block-id)
+                                 (not (agent-shell--tool-call-awaits-task-p
+                                       state (car pair)))))
+                          (map-elt state :tool-calls)))))
+
+(defun agent-shell--subagent-name-link (state row)
+  "Return ROW's name label in STATE as a link opening its buffer, or nil."
+  (when-let* ((label (agent-shell--subagent-name-label row)))
+    (agent-shell--make-button
+     :text label
+     :help "Open this subagent"
+     :kind 'subagent
+     :boxed nil
+     :action (lambda ()
+               (interactive)
+               (agent-shell-subagents-display state (map-elt row :session-id))))))
+
+(defun agent-shell--subagent-name-label (subagent)
+  "Return a styled label for SUBAGENT's name, or nil.
+
+The underlying text stays as the plain name so copying a fragment does not
+include terminal-only brackets.  A display-time replacement adds brackets
+on terminal frames, where the name face alone may not distinguish the label
+from surrounding text."
+  (when-let* ((name (map-elt subagent :name)))
+    (let ((terminal-label
+           (propertize (format "[%s]" name) 'face 'agent-shell-subagent-name)))
+      (propertize name
+                  'font-lock-face 'agent-shell-subagent-name
+                  'agent-shell-subagent-label t
+                  'display `(when (not window-system) . ,terminal-label)))))
+
+(defun agent-shell--last-agent-message-id (state session-id)
+  "Return the last agent `messageId' STATE rendered for SESSION-ID, or nil.
+
+Kept per session rather than one slot for the shell: a native subagent's
+messages render into this same shell, so a shared slot makes a message
+interrupted by another session's message look like a new one, and
+`agent-shell-ui-update-fragment' then opens a second block for it instead
+of continuing the first."
+  (alist-get session-id (map-elt state :last-agent-message-ids) nil nil #'equal))
+
+(defun agent-shell--set-last-agent-message-id (state session-id message-id)
+  "Record MESSAGE-ID as the last one rendered for SESSION-ID in STATE."
+  (agent-shell--ensure-state-key state :last-agent-message-ids)
+  (map-put! state :last-agent-message-ids
+            (cons (cons session-id message-id)
+                  (assoc-delete-all session-id
+                                    (map-elt state :last-agent-message-ids)))))
+
+(defun agent-shell--last-agent-message-block-id (state session-id)
+  "Return the fallback message block ID for SESSION-ID in STATE, or nil.
+
+ACP agents may omit `messageId'.  This per-session ID keeps a streamed
+message attached to its original fragment when another session advances the
+shared `:chunked-group-count'."
+  (alist-get session-id (map-elt state :last-agent-message-block-ids)
+             nil nil #'equal))
+
+(defun agent-shell--set-last-agent-message-block-id (state session-id block-id)
+  "Record fallback message BLOCK-ID for SESSION-ID in STATE."
+  (agent-shell--ensure-state-key state :last-agent-message-block-ids)
+  (map-put! state :last-agent-message-block-ids
+            (cons (cons session-id block-id)
+                  (assoc-delete-all session-id
+                                    (map-elt state :last-agent-message-block-ids)))))
+
+(defun agent-shell--save-async-task (state async-task-id name task-type description
+                                          can-stop show-in-transcript)
+  "Record ASYNC-TASK-ID's NAME, TASK-TYPE, DESCRIPTION, and CAN-STOP in
+STATE's registry, with an initial `:state' of \"running\".
+Only `async_task_spawned' calls this; later `async_task_progress' and
+`async_task_state_update' notifications carry no name/type/canStop of
+their own and look this up by ASYNC-TASK-ID instead.
+
+SHOW-IN-TRANSCRIPT records whether this task draws its own transcript
+card, so those later notifications can keep a hidden task hidden while
+still tracking its state.  Every task is registered regardless: the flag
+is about display, and `agent-shell-stop-async-task' can only offer what
+the registry holds."
+  (agent-shell--ensure-state-key state :async-tasks)
+  (map-put! state :async-tasks
+            (cons (cons async-task-id (list :name name :task-type task-type
+                                            :description description
+                                            :can-stop can-stop
+                                            :show-in-transcript show-in-transcript
+                                            :state "running"))
+                  (map-elt state :async-tasks))))
+
+(defun agent-shell--async-task (state async-task-id)
+  "Return the plist recorded for ASYNC-TASK-ID, or nil."
+  (map-elt (map-elt state :async-tasks) async-task-id))
+
+(defun agent-shell--set-async-task-state (state async-task-id task-state)
+  "Update ASYNC-TASK-ID's recorded `:state' to TASK-STATE in STATE's registry.
+No-op if ASYNC-TASK-ID was never registered by `agent-shell--save-async-task'."
+  (when-let* ((entry (assoc async-task-id (map-elt state :async-tasks))))
+    (setcdr entry (plist-put (cdr entry) :state task-state))))
+
+(defun agent-shell--update-async-task (state async-task-id fields)
+  "Merge plist FIELDS into ASYNC-TASK-ID's entry in STATE's registry.
+A nil value leaves the stored value alone.  No-op if ASYNC-TASK-ID was
+never registered by `agent-shell--save-async-task'."
+  (when-let* ((entry (assoc async-task-id (map-elt state :async-tasks))))
+    (cl-loop for (key value) on fields by #'cddr
+             when value
+             do (setcdr entry (plist-put (cdr entry) key value)))))
+
+(defun agent-shell--note-async-task-links (state async-task-id update)
+  "Record what UPDATE ties ASYNC-TASK-ID to in STATE, and redraw its tool call.
+
+UPDATE is claude-agent-acp's `async_task_spawned', `async_task_progress'
+or `async_task_state_update'.  Any of them may carry `outputFilePath',
+the task's log on the agent's host, and `toolCallId', the tool call that
+started the task; either can first arrive in a later update than the
+spawn (acp-subagents.ts).  A backgrounded Bash call's card shows its
+task's state (see `agent-shell--backgrounded-tool-call-status'), so it
+is drawn again here."
+  (agent-shell--update-async-task
+   state async-task-id
+   (list :output-file-path (map-elt update 'outputFilePath)
+         :tool-call-id (map-elt update 'toolCallId)))
+  (when-let* ((tool-call-id (map-elt (agent-shell--async-task state async-task-id)
+                                     :tool-call-id))
+              ((map-nested-elt state `(:tool-calls ,tool-call-id :backgrounded))))
+    (agent-shell--render-tool-call-fragment :state state :tool-call-id tool-call-id)))
+
+(defun agent-shell--async-task-of-tool-call (state tool-call-id)
+  "Return STATE's async task started by TOOL-CALL-ID, as (ID . PLIST), or nil."
+  (seq-find (lambda (entry) (equal (map-elt (cdr entry) :tool-call-id) tool-call-id))
+            (map-elt state :async-tasks)))
+
+(defun agent-shell--backgrounded-tool-call-status (state tool-call-id)
+  "Return the status STATE shows for TOOL-CALL-ID if it went to the background.
+
+claude-agent-acp marks the Bash call of a command that went to the
+background (`backgroundedBashToolCall'), on the update reporting the
+call `completed': the call returned, the command did not.  The card
+shows the command's own state instead, which is that of the async task
+whose `toolCallId' names the call, or \"running\" until that task is
+known.  Nil for a call that did not go to the background."
+  (when (map-nested-elt state `(:tool-calls ,tool-call-id :backgrounded))
+    (or (map-elt (cdr (agent-shell--async-task-of-tool-call state tool-call-id)) :state)
+        "running")))
+
+(defun agent-shell--backgrounded-tool-call-labels (state tool-call-id labels)
+  "Return LABELS for TOOL-CALL-ID's card in STATE, if it went to the background.
+
+LABELS is what `agent-shell-make-tool-call-label' returns.  For a call
+whose command went on in the background, the status shows the
+command's state (see `agent-shell--backgrounded-tool-call-status')
+rather than the call's own `completed', and the title says where it
+runs.  Any other call's LABELS come back as they are."
+  (if-let* ((status (agent-shell--backgrounded-tool-call-status state tool-call-id)))
+      `((:status . ,(agent-shell--make-status-kind-label
+                     :status status
+                     :kind (map-nested-elt state `(:tool-calls ,tool-call-id :kind))))
+        (:title . ,(string-join
+                    (delq nil (list (map-elt labels :title)
+                                    (propertize "in background"
+                                                'font-lock-face 'agent-shell-secondary)))
+                    " ")))
+    labels))
+
+(defun agent-shell--tool-call-awaits-task-p (state tool-call-id)
+  "Return non-nil if TOOL-CALL-ID's card in STATE still waits on its task.
+Such a call outlives its turn, and its subagent, until the command it
+sent to the background ends, so that end can still be drawn on it."
+  (not (member (agent-shell--backgrounded-tool-call-status state tool-call-id)
+               '(nil "completed" "failed" "stopped"))))
+
+(defun agent-shell--stoppable-async-tasks (state)
+  "Return STATE's async tasks that are still running and stoppable.
+Each element is (ASYNC-TASK-ID . PLIST), newest first."
+  (seq-filter (lambda (entry)
+                (let ((task (cdr entry)))
+                  (and (map-elt task :can-stop)
+                       (not (member (map-elt task :state)
+                                    '("completed" "failed" "stopped"))))))
+              (map-elt state :async-tasks)))
+
+(defun agent-shell--async-task-candidate-label (entry)
+  "Return a `completing-read' candidate label for async task ENTRY.
+ENTRY is (ASYNC-TASK-ID . PLIST), as returned by
+`agent-shell--stoppable-async-tasks'."
+  (format "%s (%s)"
+         (or (map-elt (cdr entry) :name) (map-elt (cdr entry) :task-type) (car entry))
+         (car entry)))
+
+(cl-defun agent-shell--async-task-stop-request (&key session-id async-task-id)
+  "Return a `_session/async_task/stop' request for SESSION-ID's ASYNC-TASK-ID.
+This is claude-agent-acp's extension for stopping a background async
+task from the client -- there is no canonical ACP method for it."
+  (unless session-id
+    (error ":session-id is required"))
+  (unless async-task-id
+    (error ":async-task-id is required"))
+  `((:method . "_session/async_task/stop")
+    (:params . ((sessionId . ,session-id)
+                (asyncTaskId . ,async-task-id)))))
+
+(defun agent-shell-stop-async-task ()
+  "Stop a running, stoppable background async task in this session.
+With more than one candidate, prompt among the currently running,
+stoppable tasks; the agent's own `async_task_state_update' notification
+updates the fragment once the task actually stops.
+
+Works from both shell and viewport buffers."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode
+                  agent-shell-viewport-edit-mode))
+  (interactive)
+  (let* ((state (with-current-buffer
+                    (or (agent-shell--current-shell)
+                        (user-error "Not in a shell or viewport buffer"))
+                  (agent-shell--state)))
+         (candidates (agent-shell--stoppable-async-tasks state)))
+    (unless candidates
+      (user-error "No stoppable background tasks in this session"))
+    (let* ((chosen (if (= (length candidates) 1)
+                       (car candidates)
+                     ;; Chosen by label through an alist, as every other
+                     ;; keyed pick in the package does (see
+                     ;; `agent-shell-prompt-queue-edit'), rather than
+                     ;; rebuilding every label to search for the one picked.
+                     (let ((choices (mapcar
+                                     (lambda (entry)
+                                       (cons (agent-shell--async-task-candidate-label entry)
+                                             entry))
+                                     candidates)))
+                       (cdr (assoc (completing-read "Stop background task: "
+                                                    choices nil t)
+                                   choices)))))
+           (async-task-id (car chosen)))
+      (agent-shell--send-async-task-stop state async-task-id))))
+
+(defun agent-shell--send-subagent-cancel (state subagent-session-id)
+  "Ask the agent to stop STATE's subagent SUBAGENT-SESSION-ID, and only it.
+
+claude-agent-acp announces a subagent clients may stop with
+`capabilities.cancel', and stops just that child on a `session/cancel'
+naming its session (`cancelChildSession'); the parent's turn runs on.
+It also keeps interrupting the shell from stopping background
+subagents (`perTaskStopAffordance'), so this is the way to stop one.
+The child's own `subagent_update' retires its row once it stopped.
+
+The child's open permission requests are answered cancelled first, as
+`agent-shell-interrupt' does for the root's: the agent drops them as it
+stops the child, but has no way to tell the client so."
+  (map-do (lambda (tool-call-id tool-call)
+            (when (and (equal (map-elt tool-call :subagent-session-id) subagent-session-id)
+                       (map-elt tool-call :permission-request-id))
+              (agent-shell--send-permission-response
+               :client (map-elt state :client)
+               :request-id (map-elt tool-call :permission-request-id)
+               :cancelled t
+               :state state
+               :tool-call-id tool-call-id)))
+          (map-elt state :tool-calls))
+  (acp-send-notification
+   :client (map-elt state :client)
+   :notification (acp-make-session-cancel-notification
+                  :session-id subagent-session-id
+                  :reason "User cancelled")))
+
+(defun agent-shell--send-async-task-stop (state async-task-id)
+  "Ask the agent to stop STATE's background task ASYNC-TASK-ID.
+The agent's own `async_task_state_update' updates the task once it
+actually stops."
+  (agent-shell--send-request
+   :state state
+   :client (map-elt state :client)
+   :request (agent-shell--async-task-stop-request
+             :session-id (map-nested-elt state '(:session :id))
+             :async-task-id async-task-id)
+   :buffer (map-elt state :buffer)
+   :on-success (lambda (acp-response)
+                 (unless (eq (map-elt acp-response 'stopped) t)
+                   (message "Background task %s could not be stopped (already finished?)"
+                            async-task-id)))
+   :on-failure (lambda (acp-error _raw-message)
+                 (message "Failed to stop background task: %s" acp-error))))
+
+(cl-defun agent-shell--make-session-archive-request (&key session-id)
+  "Return a `_session/archive' request for SESSION-ID.
+This is claude-agent-acp's AIR sessionIndex extension."
+  (unless session-id
+    (error ":session-id is required"))
+  `((:method . "_session/archive")
+    (:params . ((sessionId . ,session-id)))))
+
+(cl-defun agent-shell--make-session-unarchive-request (&key session-id)
+  "Return a `_session/unarchive' request for SESSION-ID.
+This is claude-agent-acp's AIR sessionIndex extension."
+  (unless session-id
+    (error ":session-id is required"))
+  `((:method . "_session/unarchive")
+    (:params . ((sessionId . ,session-id)))))
+
+(defun agent-shell--session-index-state ()
+  "Return the current shell's state for a sessionIndex command.
+Works from the shell and its viewport buffers.  Signal a `user-error'
+outside them, when the agent did not advertise sessionIndex, or when
+there is no session yet."
+  (let ((state (buffer-local-value
+                'agent-shell--state
+                (or (agent-shell--current-shell)
+                    (user-error "Not in a shell or viewport buffer")))))
+    (unless (map-elt state :supports-session-index)
+      (user-error "Agent does not support archiving sessions"))
+    (unless (map-nested-elt state '(:session :id))
+      (user-error "No active session"))
+    state))
+
+(defun agent-shell--acp-error-text (acp-error)
+  "Return ACP-ERROR's message, with its code when it has one."
+  (let ((text (or (map-elt acp-error 'message) (format "%s" acp-error)))
+        (code (map-elt acp-error 'code)))
+    (if code (format "%s (%s)" text code) text)))
+
+(defun agent-shell--session-archived-p (&optional state)
+  "Return non-nil if STATE's session is archived, and therefore closed.
+STATE defaults to the current shell's."
+  (map-elt (or state (agent-shell--state)) :session-archived))
+
+(defun agent-shell--set-session-archived (state archived)
+  "Record in STATE whether its session is ARCHIVED.
+Writes `:session-archived' in place, adding it to STATE when missing,
+so every holder of STATE sees the change."
+  (if-let* ((cell (assq :session-archived state)))
+      (setcdr cell archived)
+    (nconc state (list (cons :session-archived archived)))))
+
+(defun agent-shell--ensure-session-not-archived ()
+  "Signal a `user-error' if the current shell's session is archived."
+  (when (agent-shell--session-archived-p)
+    (user-error "Session archived and closed; M-x agent-shell-unarchive-session, then reload")))
+
+(defun agent-shell-archive-session ()
+  "Archive the current shell's session, which stops and closes it.
+
+Needs an agent with claude-agent-acp's sessionIndex extension.  The
+agent cancels any running turn and closes the session, so the shell
+can't prompt it again until `agent-shell-unarchive-session' and
+`agent-shell-reload'.
+
+The closed state is the shell state's `:session-archived', t while
+archived.  This command sets it on success, as does the agent's
+`session_info_update'.  Archiving from another client does not close
+this shell: each shell runs its own agent, which reports archiving only
+to the connection that has the session loaded."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode
+                  agent-shell-viewport-edit-mode))
+  (interactive)
+  (let* ((state (agent-shell--session-index-state))
+         (session-id (map-nested-elt state '(:session :id))))
+    (when (yes-or-no-p "Archive this session, stopping it and ending any running turn? ")
+      (agent-shell--send-request
+       :state state
+       :client (map-elt state :client)
+       :request (agent-shell--make-session-archive-request
+                 :session-id session-id)
+       :buffer (map-elt state :buffer)
+       :on-success (lambda (_acp-response)
+                     (agent-shell--set-session-archived state t)
+                     (message "Session archived and closed"))
+       :on-failure (lambda (acp-error _raw-message)
+                     (message "Failed to archive session: %s"
+                              (agent-shell--acp-error-text acp-error)))))))
+
+(defun agent-shell-unarchive-session ()
+  "Unarchive the current shell's session.
+
+Needs an agent with claude-agent-acp's sessionIndex extension.  This
+clears the shell state's `:session-archived', but the agent doesn't
+load the session again, so it offers `agent-shell-reload' to resume it."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode
+                  agent-shell-viewport-edit-mode))
+  (interactive)
+  (let* ((state (agent-shell--session-index-state))
+         (session-id (map-nested-elt state '(:session :id))))
+    (agent-shell--send-request
+     :state state
+     :client (map-elt state :client)
+     :request (agent-shell--make-session-unarchive-request
+               :session-id session-id)
+     :buffer (map-elt state :buffer)
+     :on-success (lambda (_acp-response)
+                   (agent-shell--set-session-archived state nil)
+                   (with-current-buffer (map-elt state :buffer)
+                     (if (y-or-n-p "Session unarchived but not loaded.  Reload it now? ")
+                         (agent-shell-reload)
+                       (message "Session unarchived; M-x agent-shell-reload to resume it"))))
+     :on-failure (lambda (acp-error _raw-message)
+                   (message "Failed to unarchive session: %s"
+                            (agent-shell--acp-error-text acp-error))))))
+
+(defun agent-shell--format-async-task-body (description summary last-tool-name usage)
+  "Format an async task fragment body from DESCRIPTION, SUMMARY,
+LAST-TOOL-NAME, and USAGE (an alist with `totalTokens', `toolUses',
+and `durationMs')."
+  (string-join
+   (delq nil
+         (list
+          (or summary description)
+          (when last-tool-name (format "Last tool: %s" last-tool-name))
+          (when usage
+            (format "%s tokens · %s tool uses"
+                    (agent-shell--format-number-compact
+                     (or (map-elt usage 'totalTokens) 0))
+                    (or (map-elt usage 'toolUses) 0)))))
+   "\n"))
 
 (cl-defun agent-shell--make-button (&key text help kind action keymap properties (boxed t))
   "Make button with TEXT, HELP text, KIND, KEYMAP, ACTION, and PROPERTIES.
@@ -6254,7 +8521,9 @@ own banner, passing along their shell-maker config."
                                    (message "Thank you!")))
    "✨ (or ask your employer to).\n\n"))
 
-(cl-defun agent-shell--start (&key config no-focus new-session session-strategy session-id fork-session-id outgoing-request-decorator cwd buffer-name fixed-buffer-name (launch-cookie nil launch-cookie-p))
+(cl-defun agent-shell--start (&key config no-focus new-session session-strategy session-id
+                                   fork-session-id fork-message-id outgoing-request-decorator cwd
+                                   buffer-name fixed-buffer-name (launch-cookie nil launch-cookie-p))
   "Programmatically start shell with CONFIG.
 
 See `agent-shell-make-agent-config' for config format.
@@ -6277,6 +8546,10 @@ Set NEW-SESSION to start a separate new session.
 SESSION-STRATEGY overrides `agent-shell-session-strategy' buffer-locally.
 SESSION-ID resumes an existing session by its id string.
 FORK-SESSION-ID forks an existing session by its id string.
+FORK-MESSAGE-ID, only meaningful alongside FORK-SESSION-ID, forks up to
+that message instead of the session's latest turn; ignored by agents
+that don't advertise claude-agent-acp's AIR fork-point extension (see
+`agent-shell--initiate-session-fork-by-id').
 OUTGOING-REQUEST-DECORATOR is passed through to `acp-make-client'.
 LAUNCH-COOKIE, when given (even nil), is used as the shell's launch
 cookie instead of calling CONFIG's `:launch-cookie-maker', so a
@@ -6454,6 +8727,8 @@ variable (see makunbound)"))
         (map-put! agent-shell--state :resume-session-id session-id))
       (when fork-session-id
         (map-put! agent-shell--state :fork-session-id fork-session-id))
+      (when fork-message-id
+        (map-put! agent-shell--state :fork-message-id fork-message-id))
       ;; Snapshot the strategy also in case it was dynamically re-bound
       (setq-local agent-shell-session-strategy
                   (or session-strategy agent-shell-session-strategy))
@@ -6573,7 +8848,17 @@ variable (see makunbound)"))
     shell-buffer))
 
 (cl-defun agent-shell--delete-fragment (&key state block-id)
-  "Delete fragment with STATE and BLOCK-ID."
+  "Delete fragment with STATE and BLOCK-ID.
+
+While a native subagent is dispatching, the fragment is looked for in
+that subagent's buffer instead, where `agent-shell--update-fragment'
+rendered it."
+  (when-let* ((subagent-buffer (agent-shell--subagent-target-buffer state)))
+    (with-current-buffer subagent-buffer
+      (agent-shell-ui-delete-fragment
+       :namespace-id (map-elt (agent-shell--subagent-row state) :namespace-id)
+       :block-id block-id :no-undo t))
+    (cl-return-from agent-shell--delete-fragment))
   (when-let* (((map-elt state :buffer))
               (viewport-buffer (agent-shell-viewport--buffer
                                 :shell-buffer (map-elt state :buffer)
@@ -6686,12 +8971,83 @@ For example, returns t when called from a timer that emojify's
 `sit-for' ran during fontification, and nil from an ordinary timer."
   (or inhibit-redisplay inhibit-modification-hooks))
 
+(cl-defun agent-shell--render-view-fragment (&key model navigation append create-new
+                                                    expanded message-id render-body-images)
+  "Render fragment MODEL into the current view buffer.
+
+For buffers that show fragments without being a shell: the viewport
+mirroring one, and a native subagent's own buffer.  NAVIGATION, APPEND,
+CREATE-NEW and EXPANDED are as in `agent-shell-ui-update-fragment', and
+MESSAGE-ID and RENDER-BODY-IMAGES as in `agent-shell--update-fragment'."
+  (let* ((buffer-undo-list t)
+         (inhibit-read-only t)
+         (auto-scroll (shell-maker--should-auto-scroll-p))
+         (window (get-buffer-window (current-buffer)))
+         (saved-window-start (and window (window-start window))))
+    (when-let* ((range (agent-shell-ui-update-fragment
+                        model
+                        :navigation navigation
+                        :append append
+                        :create-new create-new
+                        :expanded expanded
+                        :no-undo t))
+                (padding-start (map-nested-elt range '(:padding :start)))
+                (padding-end (map-nested-elt range '(:padding :end)))
+                (block-start (map-nested-elt range '(:block :start)))
+                (block-end (map-nested-elt range '(:block :end))))
+      ;; Rendered output carries `read-only t' from
+      ;; `agent-shell-ui--insert-fragment', so stamping a property over
+      ;; it needs `inhibit-read-only' as the render calls below do.
+      ;; Without it this signals `text-read-only' and aborts the
+      ;; notification before `:last-agent-message-ids' and
+      ;; `:last-entry-type' advance, splitting one streamed message
+      ;; into one message per chunk.
+      (when message-id
+        (agent-shell--stamp-message-id block-start block-end message-id))
+      ;; Restore point after narrowing to prevent scrolling
+      (save-excursion
+        ;; Apply markdown to body.
+        (save-restriction
+          (when-let* ((body-start (map-nested-elt range '(:body :start)))
+                      (body-end (map-nested-elt range '(:body :end))))
+            (narrow-to-region body-start body-end)
+            ;; Skip rendering when body is collapsed; it will be
+            ;; rendered on expand via
+            ;; `agent-shell-ui-post-expand-fragment-at-point-hook'.
+            (unless (agent-shell-ui--body-invisible-p (point-min) (point-max))
+              (agent-shell--render-markdown-body :render-images render-body-images))))
+        ;; Note: For now, we're skipping applying markdown
+        ;; on left labels as they currently carry propertized text
+        ;; for statuses (ie. boxed).
+        ;;
+        ;; Apply markdown to right label.
+        (save-restriction
+          (when-let* ((label-right-start (map-nested-elt range '(:label-right :start)))
+                      (label-right-end (map-nested-elt range '(:label-right :end))))
+            (narrow-to-region label-right-start label-right-end)
+            ;; Labels are replaced whole, never appended to, so
+            ;; nothing more is coming.
+            (agent-shell--render-markdown :render-images nil
+                                          :external-renderers nil
+                                          :complete t))))
+      (when auto-scroll
+        (goto-char (point-max))))
+    ;; Rerendering displaces the window's start marker, so restore it
+    ;; for a reader scrolled back.  While following, output growing
+    ;; above it legitimately moves it, and restoring would make the
+    ;; window jump.
+    (when (and window (not auto-scroll))
+      (set-window-start window saved-window-start t))))
+
 (defun agent-shell--arm-stream-render-timer (state)
   "Schedule STATE's pending batch without postponing an existing timer.
 
 When the timer fires mid-redisplay (see
 `agent-shell--text-change-unsafe-p'), the batch stays pending and the
-timer is rearmed."
+timer is rearmed.  The timer renders nothing once STATE's buffer is
+gone or holds another state (the shell was started over), so a batch
+never outlives its session."
+  (agent-shell--ensure-state-key state :stream-render-timer)
   (unless (map-elt state :stream-render-timer)
     (map-put! state :stream-render-timer
               (run-at-time agent-shell--stream-render-interval nil
@@ -6700,7 +9056,9 @@ timer is rearmed."
                              (if (agent-shell--text-change-unsafe-p)
                                  (agent-shell--arm-stream-render-timer state)
                                (when-let* ((buffer (map-elt state :buffer))
-                                           ((buffer-live-p buffer)))
+                                           ((buffer-live-p buffer))
+                                           ((eq (buffer-local-value 'agent-shell--state buffer)
+                                                state)))
                                  (with-current-buffer buffer
                                    (agent-shell--flush-stream-render state)))))))))
 
@@ -6720,13 +9078,25 @@ CHUNK is an alist like:
    (:body . \"Hello world\")
    (:create-new . t)
    (:above-last-prompt . nil)
-   (:render-above-prompt . nil))
+   (:message-id . \"msg_1\")
+   (:subagent-group . nil)
+   (:render-above-prompt . nil)
+   (:fragment-args . nil))
 
-Renders with the prompt placement the chunk arrived under, so an
-out-of-turn message lands above the prompt even when the render runs
-later from the timer."
-  (let ((agent-shell--render-above-prompt (map-elt chunk :render-above-prompt)))
-    (agent-shell--update-fragment
+Renders under the session the chunk arrived for: a native subagent's
+text goes to its own buffer and an out-of-turn message above the
+prompt, whichever session is dispatching when the render runs (the
+timer, or another session's update landing in between).
+
+`:fragment-args' holds further `agent-shell--update-fragment' arguments,
+which take precedence over the defaults below."
+  (let ((agent-shell--subagent-group (map-elt chunk :subagent-group))
+        (agent-shell--render-above-prompt (map-elt chunk :render-above-prompt)))
+    (apply
+     #'agent-shell--update-fragment
+     (append
+      (map-elt chunk :fragment-args)
+      (list
      :state state
      :namespace-id (map-elt chunk :namespace-id)
      :block-id (map-elt chunk :block-id)
@@ -6735,7 +9105,8 @@ later from the timer."
      :create-new (map-elt chunk :create-new)
      :navigation 'never
      :render-body-images t
-     :above-last-prompt (map-elt chunk :above-last-prompt))))
+     :above-last-prompt (map-elt chunk :above-last-prompt)
+     :message-id (map-elt chunk :message-id))))))
 
 (defun agent-shell--flush-stream-render (state)
   "Render STATE's pending streamed text, if any."
@@ -6746,31 +9117,44 @@ later from the timer."
     (agent-shell--render-streamed-chunk state pending)))
 
 (cl-defun agent-shell--update-streamed-fragment (&key state namespace-id block-id body
-                                                      create-new above-last-prompt)
+                                                      create-new above-last-prompt message-id
+                                                      fragment-args)
   "Append BODY to streamed fragment BLOCK-ID in STATE.
 
-NAMESPACE-ID, CREATE-NEW, and ABOVE-LAST-PROMPT follow
-`agent-shell--update-fragment'.  Chunks for the same fragment are
+NAMESPACE-ID, CREATE-NEW, ABOVE-LAST-PROMPT and MESSAGE-ID follow
+`agent-shell--update-fragment'.  FRAGMENT-ARGS is a plist of further
+arguments to it, such as a thought's labels and group; only chunks
+with equal FRAGMENT-ARGS batch together.  Chunks for the same fragment are
 batched while `agent-shell--stream-render-interval' is non-nil.  A
 different fragment or CREATE-NEW flushes the previous batch first.
 
-A batch keeps the prompt placement (`agent-shell--render-above-prompt')
-its chunks arrived under, for `agent-shell--render-streamed-chunk' to
-restore."
+A batch keeps the dispatching session (`agent-shell--subagent-group')
+and prompt placement (`agent-shell--render-above-prompt') its chunks
+arrived under, for `agent-shell--render-streamed-chunk' to restore.
+It is keyed by that session as well as the fragment, so a subagent's
+chunks never merge with the root's (see
+`agent-shell--activity-group-session-key')."
+  (agent-shell--ensure-state-key state :stream-render-pending)
   (let ((chunk (list (cons :namespace-id namespace-id)
                      (cons :block-id block-id)
                      (cons :body body)
                      (cons :create-new create-new)
                      (cons :above-last-prompt above-last-prompt)
-                     (cons :render-above-prompt agent-shell--render-above-prompt)))
+                     (cons :message-id message-id)
+                     (cons :session-key (agent-shell--activity-group-session-key))
+                     (cons :subagent-group agent-shell--subagent-group)
+                     (cons :render-above-prompt agent-shell--render-above-prompt)
+                     (cons :fragment-args fragment-args)))
         (pending (map-elt state :stream-render-pending)))
     (cond
      ((not agent-shell--stream-render-interval)
       (agent-shell--render-streamed-chunk state chunk))
      ((and pending
            (not create-new)
+           (equal (map-elt pending :session-key) (map-elt chunk :session-key))
            (equal (map-elt pending :namespace-id) namespace-id)
-           (equal (map-elt pending :block-id) block-id))
+           (equal (map-elt pending :block-id) block-id)
+           (equal (map-elt pending :fragment-args) fragment-args))
       (map-put! pending :body (concat (map-elt pending :body) body)))
      (t
       (agent-shell--flush-stream-render state)
@@ -6780,11 +9164,12 @@ restore."
 (cl-defun agent-shell--update-fragment (&key state namespace-id block-id label-left label-right
                                              body append create-new navigation expanded
                                              render-body-images above-last-prompt
-                                             group-id group-label (group-expanded t))
+                                             group-id group-label (group-expanded t) message-id)
   "Update fragment in the shell buffer.
 
 Creates or updates existing dialog using STATE's request count as namespace
-unless NAMESPACE-ID (rarely needed).  Rely on count is possible.
+unless NAMESPACE-ID (rarely needed), or unless the fragment belongs to a
+native subagent, which pins its own (see `agent-shell--fragment-namespace-id').
 
 BLOCK-ID uniquely identifies the block.
 
@@ -6801,7 +9186,12 @@ Programmatic fragment updates do not enter undo history.
 
 GROUP-ID nests this block under a collapsible group header, materialized
 from GROUP-LABEL on first use (see `agent-shell-ui-make-fragment-model'),
-with GROUP-EXPANDED as the group's initial fold state."
+with GROUP-EXPANDED as the group's initial fold state.
+
+MESSAGE-ID, when given, is stamped across the block as the
+`agent-shell-message-id' text property, so `agent-shell--message-id-at-point'
+can recover the ACP `messageId' a rendered message came from (used by
+`agent-shell-fork-at-point')."
   ;; Streamed text lands before this fragment, never after it.
   (agent-shell--flush-stream-render state)
   ;; A persistent prompt is live for the whole turn, so there is always one
@@ -6812,6 +9202,14 @@ with GROUP-EXPANDED as the group's initial fold state."
     (setq above-last-prompt t))
   (when label-right
     (setq label-right (string-trim label-right)))
+  ;; Settle the namespace once, so both renders below agree on where this
+  ;; fragment lives.  A native subagent's content goes to the namespace
+  ;; pinned on its row whatever the root's turn is doing, and it is
+  ;; resolved here rather than at each call site so every writer lands in
+  ;; the same place.
+  (setq namespace-id (or namespace-id
+                         (map-elt (agent-shell--subagent-row state) :namespace-id)
+                         (map-elt state :request-count)))
   ;; Convert non-standard multiline single-backtick code spans to fenced
   ;; code blocks so the markdown renderer can recognize them as source
   ;; blocks, but only for labels that start with `.
@@ -6830,7 +9228,24 @@ with GROUP-EXPANDED as the group's initial fold state."
                "`")
            "Snippet\n\n```\n\\1\n```\n"
            label-right)))
+  ;; A native subagent's content renders in its own buffer, and nowhere
+  ;; else: not in the shell, whose pages are the user's own turns, nor in
+  ;; the viewport mirroring them.
+  (when-let* ((subagent-buffer (agent-shell--subagent-target-buffer state)))
+    (with-current-buffer subagent-buffer
+      (agent-shell--render-view-fragment
+       :model (agent-shell-ui-make-fragment-model
+               :namespace-id namespace-id
+               :block-id block-id
+               :label-left label-left
+               :label-right label-right
+               :body body)
+       :navigation navigation :append append :create-new create-new
+       :expanded expanded :message-id message-id
+       :render-body-images render-body-images))
+    (cl-return-from agent-shell--update-fragment))
   (when-let* (((map-elt state :buffer))
+              ((agent-shell--latest-page-namespace-p state namespace-id))
               (viewport-buffer (agent-shell-viewport--buffer
                                 :shell-buffer (map-elt state :buffer)
                                 :existing-only t))
@@ -6838,65 +9253,19 @@ with GROUP-EXPANDED as the group's initial fold state."
                  (and (derived-mode-p 'agent-shell-viewport-view-mode)
                       (agent-shell-viewport--showing-latest-p)))))
     (with-current-buffer viewport-buffer
-      (let* ((buffer-undo-list t)
-             (inhibit-read-only t)
-             (auto-scroll (shell-maker--should-auto-scroll-p))
-             (window (get-buffer-window (current-buffer)))
-             (saved-window-start (and window (window-start window))))
-        (when-let* ((range (agent-shell-ui-update-fragment
-                            (agent-shell-ui-make-fragment-model
-                             :namespace-id (or namespace-id
-                                               (map-elt state :request-count))
-                             :block-id block-id
-                             :label-left label-left
-                             :label-right label-right
-                             :body body
-                             :group-id group-id
-                             :group-label group-label
-                             :group-expanded group-expanded)
-                            :navigation navigation
-                            :append append
-                            :create-new create-new
-                            :expanded expanded
-                            :no-undo t))
-                    (padding-start (map-nested-elt range '(:padding :start)))
-                    (padding-end (map-nested-elt range '(:padding :end)))
-                    (block-start (map-nested-elt range '(:block :start)))
-                    (block-end (map-nested-elt range '(:block :end))))
-          ;; Restore point after narrowing to prevent scrolling
-          (save-excursion
-            ;; Apply markdown to body.
-            (save-restriction
-              (when-let* ((body-start (map-nested-elt range '(:body :start)))
-                          (body-end (map-nested-elt range '(:body :end))))
-                (narrow-to-region body-start body-end)
-                ;; Skip rendering when body is collapsed; it will be
-                ;; rendered on expand via
-                ;; `agent-shell-ui-post-expand-fragment-at-point-hook'.
-                (unless (agent-shell-ui--body-invisible-p (point-min) (point-max))
-                  (agent-shell--render-markdown-body :render-images render-body-images))))
-            ;; Note: For now, we're skipping applying markdown
-            ;; on left labels as they currently carry propertized text
-            ;; for statuses (ie. boxed).
-            ;;
-            ;; Apply markdown to right label.
-            (save-restriction
-              (when-let* ((label-right-start (map-nested-elt range '(:label-right :start)))
-                          (label-right-end (map-nested-elt range '(:label-right :end))))
-                (narrow-to-region label-right-start label-right-end)
-                ;; Labels are replaced whole, never appended to, so
-                ;; nothing more is coming.
-                (agent-shell--render-markdown :render-images nil
-                                              :external-renderers nil
-                                              :complete t))))
-          (when auto-scroll
-            (goto-char (point-max))))
-        ;; Rerendering displaces the window's start marker, so restore it
-        ;; for a reader scrolled back.  While following, output growing
-        ;; above it legitimately moves it, and restoring would make the
-        ;; window jump (see #964).
-        (when (and window (not auto-scroll))
-          (set-window-start window saved-window-start t)))))
+      (agent-shell--render-view-fragment
+       :model (agent-shell-ui-make-fragment-model
+               :namespace-id namespace-id
+               :block-id block-id
+               :label-left label-left
+               :label-right label-right
+               :body body
+               :group-id group-id
+               :group-label group-label
+               :group-expanded group-expanded)
+       :navigation navigation :append append :create-new create-new
+       :expanded expanded :message-id message-id
+       :render-body-images render-body-images)))
   (with-current-buffer (map-elt state :buffer)
     (unless (and (derived-mode-p 'agent-shell-mode)
                  (equal (current-buffer)
@@ -6931,8 +9300,7 @@ with GROUP-EXPANDED as the group's initial fold state."
         (shell-maker-with-auto-scroll-edit
          (when-let* ((range (agent-shell-ui-update-fragment
                              (agent-shell-ui-make-fragment-model
-                              :namespace-id (or namespace-id
-                                                (map-elt state :request-count))
+                              :namespace-id namespace-id
                               :block-id block-id
                               :label-left label-left
                               :label-right label-right
@@ -6959,6 +9327,10 @@ with GROUP-EXPANDED as the group's initial fold state."
                                 (list part (copy-marker start) (copy-marker end t))))
                             '(:padding :group-header :block :body
                               :label-left :label-right)))))
+           ;; See the sibling branch above: this needs `inhibit-read-only'
+           ;; for the same reason the render calls below do.
+           (when message-id
+             (agent-shell--stamp-message-id block-start block-end message-id))
            (save-restriction
              ;; TODO: Move this to shell-maker?
              (let ((inhibit-read-only t))
@@ -7559,6 +9931,7 @@ defaulting to the frame width."
     (:background-mode . ,(frame-parameter nil 'background-mode))
     (:context-indicator . ,(agent-shell--context-usage-indicator))
     (:cost-indicator . ,(agent-shell--cost-indicator))
+    (:subagents-indicator . ,(agent-shell-subagents--header-indicator state))
     (:busy-indicator-frame . ,(agent-shell--busy-indicator-frame))
     (:position . ,position)
     (:status . ,status)
@@ -7760,6 +10133,7 @@ everything, as it animates and must not shift the segments before it.
                           'font-lock-face 'agent-shell-session-directory))
             (map-elt header-model :session-id)
             (map-elt header-model :cost-indicator)
+            (map-elt header-model :subagents-indicator)
             (map-elt header-model :session-title))
            " ➤ ")
           (map-elt header-model :busy-indicator-frame)))
@@ -7886,6 +10260,20 @@ everything, as it animates and must not shift the segments before it.
                                                                               'default)))
                                                                 (dx . "8"))
                                                               (substring-no-properties (map-elt header-model :cost-indicator)))))
+                                ;; Running subagents (optional)
+                                (when (map-elt header-model :subagents-indicator)
+                                  (dom-append-child text-node
+                                                    (dom-node 'tspan
+                                                              `((fill . ,(agent-shell--svg-fill-color 'default))
+                                                                (dx . "8"))
+                                                              "➤"))
+                                  (dom-append-child text-node
+                                                    (dom-node 'tspan
+                                                              `((fill . ,(agent-shell--svg-fill-color
+                                                                          'agent-shell-subagent-name))
+                                                                (dx . "8"))
+                                                              (substring-no-properties
+                                                               (map-elt header-model :subagents-indicator)))))
                                 text-node))
              ;; Bottom text line
              (svg--append svg (let ((text-node (dom-node 'text
@@ -8341,6 +10729,26 @@ Session events:
     :data contains :title
   `status-changed'        - `agent-shell-status' changed
     :data contains :status
+
+
+  `state-changed'         - The session or one of its children changed
+    run state
+    :data contains :id, :state (\"running\", \"requires_action\" or
+    \"idle\", as ACP v2's `state_update' names them) and :stop-reason
+    (for example \"end_turn\", nil when not reported).  :id is nil for
+    the session itself, whose state only agents that declare one
+    report (Claude Code and omp), and covers the turns it starts on
+    its own too.  For a child it is \"subagent/ID\" or \"task/ID\",
+    reported for every agent with subagents or async tasks.
+  `vcs-state-changed'     - The agent's shell command changed git state
+    :data contains :kind (\"commit\", \"push\", \"merge\", \"rebase\"
+    or a newer kind), :branch (may be nil) and :cwd (the directory the
+    command ran in).  Only agents that report it: Claude Code.
+  `rate-limit-rejected'   - A subscription usage limit was reached
+    :data contains :type (for example \"five_hour\", nil when not
+    reported), :status, :utilization (0 to 1) and :resets-at (epoch
+    seconds).  Emitted once per limit until it is allowed again.  Only
+    agents that report it: Claude Code.
   `session-restored'      - Reloaded session fully replayed and settled
   `input-submitted'       - User submitted input to the agent
     :data contains :prompt (the text sent to the agent, with any
@@ -8569,6 +10977,69 @@ reported in a warning above the prompt."
 
 %s" (string-join (nreverse failures) "\n"))))))))
 
+(defun agent-shell--air-capabilities-meta (&rest capabilities)
+  "Build the AIR `_meta' payload for the initialize request's `clientCapabilities'.
+
+CAPABILITIES is a list of capability name strings (e.g. \"asyncTasks\").
+This is claude-agent-acp's JetBrains AIR extension format
+(`_meta.jetbrains.air.capabilities'), for capabilities that have no
+canonical ACP `clientCapabilities' field yet.  Nest the result inside
+`clientCapabilities': that is where agents read it (claude-agent-acp,
+codex-acp), while a request-level `_meta' goes unnoticed.  Agents that
+don't implement the extension ignore the unrecognized `_meta' key."
+  (list (cons 'jetbrains
+              (list (cons 'air
+                          (list (cons 'version 1)
+                                (cons 'capabilities (vconcat capabilities))))))))
+
+(defun agent-shell--air-client-capabilities-meta ()
+  "Return the AIR `_meta' naming every extension feature this client renders.
+
+The agent gates each feature on the client naming it here: background
+tasks on \"asyncTasks\", and the ordered, bounded `session/list' on
+\"sessionIndex\".  A feature rendered but not named is dead code, since
+the agent never sends its notifications; a feature named but not
+rendered leaves its notifications unhandled.  Keep this list and what
+`agent-shell--dispatch-notification' handles in step.
+
+Leave out \"nativeSubagentSessions\": naming it makes claude-agent-acp
+send AIR's older subagent draft, which this client does not render,
+instead of the subagents RFD.
+
+Unlike the others, the agent answers \"sessionIndex\" by advertising it
+back (see `agent-shell--air-capability-advertised-p'), and only then
+accepts the list options of `agent-shell--make-session-list-request'."
+  (agent-shell--air-capabilities-meta "asyncTasks" "sessionIndex"))
+
+(defun agent-shell--air-extension-supported-p (acp-response)
+  "Return non-nil when ACP-RESPONSE's agent implements the AIR extension.
+
+ACP-RESPONSE is an `initialize' response.  The agent advertises the
+extension as a version and capability list under the response's
+top-level `_meta.jetbrains.air', a sibling of `agentCapabilities'.
+
+Read rather than assumed, because the extension is one vendor's: an
+agent that never advertised it ignores AIR `_meta' on the requests we
+send, which turns a feature riding one into a silent no-op."
+  (and (map-nested-elt acp-response '(_meta jetbrains air version)) t))
+
+(defun agent-shell--air-capability-advertised-p (acp-response capability)
+  "Return t when ACP-RESPONSE's agent advertises AIR CAPABILITY, else nil.
+
+ACP-RESPONSE is an `initialize' response; CAPABILITY is a capability
+name string.  The agent lists its capabilities as an array under the
+response's top-level `_meta.jetbrains.air.capabilities'.
+
+  (agent-shell--air-capability-advertised-p
+   \='((_meta (jetbrains (air (version . 1)
+                             (capabilities . [\"sessionIndex\"])))))
+   \"sessionIndex\")
+  ;; => t"
+  (and (seq-contains-p (map-nested-elt acp-response
+                                       '(_meta jetbrains air capabilities))
+                       capability)
+       t))
+
 (cl-defun agent-shell--initialize-client ()
   "Initialize ACP client."
   (agent-shell--update-bootstrapping-fragment
@@ -8683,7 +11154,29 @@ Must provide ON-INITIATED (lambda ())."
                             (version . ,agent-shell--version))
              :read-text-file-capability agent-shell-text-file-capabilities
              :write-text-file-capability agent-shell-text-file-capabilities
-             :elicitation-form-capability t)
+             :elicitation-form-capability t
+             ;; Vendor extensions are advertised per agent rather than from
+             ;; here: the `jetbrains.air' namespace is one vendor's, and a
+             ;; shared handshake would send every vendor's keys to every
+             ;; agent with no way for one config to opt out.  The payload
+             ;; rides inside `clientCapabilities' because that is where
+             ;; agents read it (claude-agent-acp, codex-acp): a request-level
+             ;; `_meta' goes unnoticed and every gated feature silently
+             ;; falls back.  `subagents' is the subagents RFD's client
+             ;; capability (agent-client-protocol#1992), also per agent:
+             ;; claude-agent-acp answers it with `subagent_update' and
+             ;; `session_message' unless the AIR `_meta' names
+             ;; "nativeSubagentSessions", while codex-acp answers it with
+             ;; AIR's older `subagent_spawned' draft, which this client
+             ;; does not render.  Unknown capabilities and `_meta' keys are
+             ;; ignored per the ACP spec.
+             :client-capabilities (append (map-nested-elt
+                                           agent-shell--state
+                                           '(:agent-config :client-capabilities))
+                                         (when-let* ((air-meta (map-nested-elt
+                                                                agent-shell--state
+                                                                '(:agent-config :initialize-meta))))
+                                           `((_meta . ,air-meta)))))
    :on-success (lambda (acp-response)
                  (with-current-buffer shell-buffer
                    (let ((acp-session-capabilities (or (map-elt acp-response 'sessionCapabilities)
@@ -8730,6 +11223,27 @@ Must provide ON-INITIATED (lambda ())."
                    ;; `agentCapabilities'.  See `agent-shell-steering-supported-p'.
                    (map-put! agent-shell--state :supports-steering
                              (eq (map-nested-elt acp-response '(_meta steering supported)) t))
+                   ;; A fork point rides the AIR extension's `_meta', so an
+                   ;; agent that never advertised the extension ignores it and
+                   ;; forks the latest turn instead.  See
+                   ;; `agent-shell--air-extension-supported-p'.  The advert
+                   ;; only counts when this client sent AIR `_meta' too: an
+                   ;; agent can advertise AIR to every client yet honor a fork
+                   ;; point only for one that named the extension, as current
+                   ;; omp does.  Older omp builds advertised AIR but ignored
+                   ;; fork points even then, which this cannot tell apart.
+                   (map-put! agent-shell--state :supports-fork-point
+                             (and (map-nested-elt agent-shell--state
+                                                  '(:agent-config :initialize-meta))
+                                  (agent-shell--air-extension-supported-p acp-response)))
+                   ;; Advertised only to a client that named it in
+                   ;; `agent-shell--air-client-capabilities-meta'.
+                   (map-put! agent-shell--state :supports-session-index
+                             (agent-shell--air-capability-advertised-p
+                              acp-response "sessionIndex"))
+                   (map-put! agent-shell--state :supports-session-batch-get
+                             (agent-shell--air-capability-advertised-p
+                              acp-response "sessionBatchGet"))
                    (when-let* ((agent-capabilities (map-elt acp-response 'agentCapabilities)))
                      (map-put! agent-shell--state :supports-session-load
                                (eq (map-elt agent-capabilities 'loadSession) t))
@@ -9196,6 +11710,7 @@ Must provide ON-SESSION-INIT (lambda ())."
       (if (map-elt (agent-shell--state) :supports-session-fork)
           (agent-shell--initiate-session-fork-by-id
            :session-id fork-session-id
+           :message-id (map-elt (agent-shell--state) :fork-message-id)
            :shell-buffer shell-buffer
            :on-session-init on-session-init)
         ;; Forking not supported. Start a new session.
@@ -9287,17 +11802,57 @@ for the current year, or \"Mon DD, YYYY\" for other years."
   (file-name-nondirectory
    (directory-file-name (or (map-elt acp-session 'cwd) ""))))
 
+(defun agent-shell--air-session-field (acp-session field)
+  "Return FIELD from ACP-SESSION's AIR session index metadata.
+
+claude-agent-acp's session index adds fields under
+`_meta.jetbrains.air' to each `session/list' row.
+
+  (agent-shell--air-session-field
+   \\='((sessionId . \"s1\")
+     (_meta . ((jetbrains . ((air . ((state . \"running\"))))))))
+   \\='state)
+  ;; => \"running\""
+  (map-nested-elt acp-session (list '_meta 'jetbrains 'air field)))
+
 (defun agent-shell--session-title (acp-session)
-  "Return display title for ACP-SESSION, truncated to 50 chars."
+  "Return display title for ACP-SESSION, truncated to 50 chars.
+
+Forked sessions get a \"↳ \" prefix and archived ones an
+\" [archived]\" suffix.
+
+  (agent-shell--session-title
+   \\='((title . \"Fix tests\")
+     (_meta . ((jetbrains . ((air . ((forkedFrom . \"s0\"))))))))
+  ;; => \"↳ Fix tests\""
   (let ((title (or (map-elt acp-session 'title) "Untitled")))
-    (if (> (length title) 50)
-        (concat (substring title 0 47) "...")
-      title)))
+    (concat (when (agent-shell--air-session-field acp-session 'forkedFrom)
+              "↳ ")
+            (if (> (length title) 50)
+                (concat (substring title 0 47) "...")
+              title)
+            (when (agent-shell--air-session-field acp-session 'archived)
+              " [archived]"))))
+
+(defun agent-shell--session-state-label (acp-session)
+  "Return ACP-SESSION's AIR state as a selection label.
+
+Idle and unknown states yield an empty string.
+
+  (agent-shell--session-state-label
+   \\='((_meta . ((jetbrains . ((air . ((state . \"requires_action\")))))))))
+  ;; => \"needs input\""
+  (pcase (agent-shell--air-session-field acp-session 'state)
+    ("running" "running")
+    ("requires_action" "needs input")
+    ("error" "error")
+    (_ "")))
 
 (defun agent-shell--session-column-value (column acp-session)
   "Return the string value for COLUMN from ACP-SESSION.
 
-COLUMN is a symbol: `directory', `title', `date', or `session-id'.
+COLUMN is a symbol: `directory', `title', `date', `state', `model',
+or `session-id'.
 
   (agent-shell--session-column-value
    \\='directory
@@ -9307,14 +11862,19 @@ COLUMN is a symbol: `directory', `title', `date', or `session-id'.
     ('directory (agent-shell--session-dir-name acp-session))
     ('title (agent-shell--session-title acp-session))
     ('date (agent-shell--format-session-date
-            (or (map-elt acp-session 'updatedAt)
+            (or (agent-shell--air-session-field acp-session 'lastPromptAt)
+                (map-elt acp-session 'updatedAt)
                 (map-elt acp-session 'createdAt)
                 "unknown-time")))
+    ('state (agent-shell--session-state-label acp-session))
+    ('model (or (agent-shell--air-session-field acp-session 'model) ""))
     ('session-id (or (map-elt acp-session 'sessionId) ""))
     (_ "")))
 
-(defun agent-shell--session-column-face (column)
+(defun agent-shell--session-column-face (column &optional acp-session)
   "Return the face for COLUMN in the session selection prompt.
+
+The `state' column's face depends on ACP-SESSION's state.
 
   (agent-shell--session-column-face \\='directory)
   ;; => `agent-shell-session-directory'"
@@ -9322,26 +11882,51 @@ COLUMN is a symbol: `directory', `title', `date', or `session-id'.
     ('directory 'agent-shell-session-directory)
     ('title 'agent-shell-session-title)
     ('date 'agent-shell-session-date)
+    ('state (pcase (agent-shell--air-session-field acp-session 'state)
+              ("running" 'agent-shell-session-state-running)
+              ("requires_action" 'agent-shell-session-state-needs-input)
+              ("error" 'agent-shell-session-state-error)))
+    ('model 'agent-shell-session-model)
     ('session-id 'agent-shell-session-id)
     (_ nil)))
 
-(defun agent-shell--session-selection-columns ()
-  "Return the list of columns for session selection.
-Always includes directory, title, and date.  Appends session-id
-when `agent-shell-show-session-id' is non-nil."
-  (if agent-shell-show-session-id
-      '(directory title date session-id)
-    '(directory title date)))
+(defun agent-shell--session-selection-columns (&optional acp-sessions)
+  "Return the list of columns for selecting one of ACP-SESSIONS.
 
-(cl-defun agent-shell--session-choice-label (&key acp-session max-widths)
+Always includes directory, title, and date.  Adds state when any
+session reports one, model when `agent-shell-show-session-model' is
+non-nil and any session reports one, and session-id when
+`agent-shell-show-session-id' is non-nil.
+
+  (agent-shell--session-selection-columns
+   \\='(((sessionId . \"s1\")
+      (_meta . ((jetbrains . ((air . ((state . \"idle\"))))))))))
+  ;; => (directory title date state)"
+  (seq-filter
+   #'identity
+   (list 'directory 'title 'date
+         (when (seq-some (lambda (acp-session)
+                           (agent-shell--air-session-field acp-session 'state))
+                         acp-sessions)
+           'state)
+         (when (and agent-shell-show-session-model
+                    (seq-some (lambda (acp-session)
+                                (agent-shell--air-session-field acp-session 'model))
+                              acp-sessions))
+           'model)
+         (when agent-shell-show-session-id
+           'session-id))))
+
+(cl-defun agent-shell--session-choice-label (&key acp-session max-widths columns)
   "Return completion label for ACP-SESSION.
-MAX-WIDTHS is an alist mapping column symbols to their max widths."
-  (let* ((columns (agent-shell--session-selection-columns))
+MAX-WIDTHS is an alist mapping column symbols to their max widths.
+COLUMNS defaults to `agent-shell--session-selection-columns'."
+  (let* ((columns (or columns (agent-shell--session-selection-columns)))
          parts
          (last-col (car (last columns))))
     (dolist (col columns)
       (let* ((value (agent-shell--session-column-value col acp-session))
-             (face (agent-shell--session-column-face col))
+             (face (agent-shell--session-column-face col acp-session))
              (max-width (or (map-elt max-widths col) (length value)))
              (padded (if (eq col last-col)
                          value
@@ -9352,12 +11937,14 @@ MAX-WIDTHS is an alist mapping column symbols to their max widths."
         (push (if face (propertize padded 'face face) padded) parts)))
     (apply #'concat (nreverse parts))))
 
-(defun agent-shell--prompt-select-session (acp-sessions)
+(defun agent-shell--prompt-select-session (acp-sessions &optional offer-archived)
   "Prompt to choose one from ACP-SESSIONS.
 
-Return selected session alist, nil to start a new session, or
+Return selected session alist, nil to start a new session,
 `:other-shell' when the user chose an existing shell (already
-displayed and bootstrapping shell killed).
+displayed and bootstrapping shell killed), or `:show-archived' when
+OFFER-ARCHIVED is non-nil and the user asked to list archived sessions
+too.
 Falls back to latest session in batch mode (e.g. tests)."
   (when (or acp-sessions (agent-shell-buffers))
     (if noninteractive
@@ -9365,7 +11952,7 @@ Falls back to latest session in batch mode (e.g. tests)."
       (let* ((other-shells (seq-remove (lambda (b) (eq b (current-buffer)))
                                        (agent-shell-buffers)))
              (new-session-choice "New shell")
-             (columns (agent-shell--session-selection-columns))
+             (columns (agent-shell--session-selection-columns acp-sessions))
              (max-widths (when acp-sessions
                            (mapcar (lambda (col)
                                      (cons col (apply #'max
@@ -9380,10 +11967,13 @@ Falls back to latest session in batch mode (e.g. tests)."
                                              (cons "New temp shell" :temp-shell))
                                        (when other-shells
                                          (list (cons "Switch to shell buffer" :other-shell)))
+                                       (when offer-archived
+                                         (list (cons "Show archived sessions" :show-archived)))
                                        (mapcar (lambda (acp-session)
                                                  (cons (agent-shell--session-choice-label
                                                         :acp-session acp-session
-                                                        :max-widths max-widths)
+                                                        :max-widths max-widths
+                                                        :columns columns)
                                                        acp-session))
                                                acp-sessions))))
              ;; Some completion frameworks yielded appended (nil) to each line
@@ -9419,6 +12009,7 @@ Falls back to latest session in batch mode (e.g. tests)."
                              default-choice))))
           (pcase (map-elt session-choices selection)
             (:new-shell nil)
+            (:show-archived :show-archived)
             (:other-shell
              (let ((other-shell (agent-shell--read-shell-buffer
                                  :prompt "Switch to shell buffer: "
@@ -9644,14 +12235,16 @@ it."
   (and (memq (agent-shell--effective-restore-verbosity state) '(last first-last full))
        (map-elt state :supports-session-load)))
 
-(defun agent-shell--make-pending-restore ()
-  "Return a fresh pending-restore accumulator.
+(defun agent-shell--make-pending-restore (&optional session-id)
+  "Return a fresh pending-restore accumulator for loading SESSION-ID.
 
 Buffers `session/update' notifications grouped by prompt turn so
 the turns selected by `agent-shell-session-restore-verbosity' can
-be replayed once `session/load' completes."
+be replayed once `session/load' completes.  SESSION-ID tells the
+root's updates from a replayed subagent's."
   (list (cons :prompt-turns (list nil))
-        (cons :in-agent-response nil)))
+        (cons :in-agent-response nil)
+        (cons :session-id session-id)))
 
 (defun agent-shell--append-restore-notification (state acp-notification)
   "Append ACP-NOTIFICATION into STATE's pending-restore accumulator.
@@ -9660,7 +12253,9 @@ Groups notifications by prompt turn.  A new turn begins when a
 `user_message_chunk' arrives after agent activity (agent
 message, thought, tool call, or plan) — i.e. the user sending a
 fresh prompt in reply to the agent.  Notifications without a
-boundary effect are appended to the current turn.
+boundary effect are appended to the current turn.  So is a replayed
+subagent's every update: its prompt is what its parent told it
+mid-turn, no user's.
 
 Example.  After appending notifications of these `sessionUpdate'
 kinds in order (each NAME below stands for the full notification):
@@ -9675,8 +12270,13 @@ first, newest notification within first):
   (let* ((pending (map-elt state :pending-restore))
          (prompt-turns (map-elt pending :prompt-turns))
          (in-agent-response (map-elt pending :in-agent-response))
-         (update-type (map-nested-elt acp-notification '(params update sessionUpdate))))
+         (update-type (map-nested-elt acp-notification '(params update sessionUpdate)))
+         (session-id (map-nested-elt acp-notification '(params sessionId)))
+         (root-session-id (map-elt pending :session-id)))
     (cond
+     ;; A replayed subagent's update moves no turn boundary.
+     ((and root-session-id session-id
+           (not (equal session-id root-session-id))))
      ((equal update-type "user_message_chunk")
       (when in-agent-response
         (push nil prompt-turns)
@@ -9702,7 +12302,28 @@ out.  Returns nil when nothing was buffered."
     (map-put! state :pending-restore nil)))
 
 (defun agent-shell--replay-turn (state turn)
-  "Dispatch each notification in TURN through STATE's notification handler."
+  "Dispatch each notification in TURN through STATE's notification handler.
+
+A turn whose agent activity precedes any user prompt opens on an empty
+prompt.  A compacted session replays from its compaction, and the
+agent's continuation after it has no prompt of its own; without one the
+turn gets no end-of-prompt marker, so it is no page the viewport can
+show (see `agent-shell--turns')."
+  (when (eq (seq-some (lambda (notification)
+                        (pcase (map-nested-elt notification '(params update sessionUpdate))
+                          ("user_message_chunk" 'prompt)
+                          ((or "agent_message_chunk" "agent_thought_chunk"
+                               "tool_call" "tool_call_update" "plan"
+                               "compaction_update" "compaction_summary_chunk")
+                           'activity)))
+                      turn)
+            'activity)
+    (agent-shell--on-notification
+     :state state
+     :acp-notification '((method . "session/update")
+                         (params . ((update . ((sessionUpdate . "user_message_chunk")
+                                               (content . ((type . "text")
+                                                           (text . ""))))))))))
   (dolist (notification turn)
     (agent-shell--on-notification :state state :acp-notification notification)))
 
@@ -9844,7 +12465,7 @@ completes."
                                               'read-only t
                                               'front-sticky '(read-only)
                                               'rear-nonsticky '(field read-only)))))
-                      (map-put! state :last-entry-type nil))))
+                      (agent-shell--activity-group-note-entry-type state nil))))
               (map-put! state :active-requests saved-active-requests))
             ;; Replay renders history as a live turn would, so the last replayed
             ;; group is left expanded under `latest'.  Nothing is actually
@@ -9981,7 +12602,7 @@ the shell (see `agent-shell--fail-shell')."
   (let ((use-load (agent-shell--use-session-load-p (agent-shell--state))))
     (when (and use-load (agent-shell--has-pending-restore-p (agent-shell--state)))
       (map-put! (agent-shell--state) :pending-restore
-                (agent-shell--make-pending-restore)))
+                (agent-shell--make-pending-restore session-id)))
     (agent-shell--send-request
      :state (agent-shell--state)
      :client (map-elt (agent-shell--state) :client)
@@ -10029,8 +12650,40 @@ the shell (see `agent-shell--fail-shell')."
                        :session-id session-id
                        :reason (map-elt acp-error 'message))))))))
 
-(cl-defun agent-shell--initiate-session-fork-by-id (&key session-id shell-buffer on-session-init)
-  "Fork session SESSION-ID with SHELL-BUFFER and ON-SESSION-INIT."
+(defun agent-shell--fork-message-meta (message-id)
+  "Return an AIR `_meta' fragment forking up to MESSAGE-ID.
+
+This is claude-agent-acp's fork-point extension: without it, `session/fork'
+always forks from the session's latest turn.  Ignored by agents that
+don't implement it, which fork from the latest turn as usual.  The wire
+shape is `_meta.jetbrains.air.fork = {version: 1, messageId: MESSAGE-ID}'."
+  (list (cons 'jetbrains
+              (list (cons 'air
+                          (list (cons 'fork
+                                      (list (cons 'version 1)
+                                            (cons 'messageId message-id)))))))))
+
+(defun agent-shell--fork-request-meta (session-meta message-id)
+  "Return the `_meta' for a `session/fork' request.
+
+SESSION-META is the agent config's `:session-meta'.  MESSAGE-ID, when
+non-nil, adds the fork point; see `agent-shell--fork-message-meta'.
+
+Also asks the agent to title the fork after its own turns once it has
+taken one: left alone, claude-agent-acp names a fork after its parent,
+which says where it came from rather than what it went on to be about.
+The key is only sent when SESSION-META lacks it, so a config that already
+sets it is not repeated.  Agents that do not know it ignore it."
+  (append session-meta
+          (unless (assq 'generateSessionTitle session-meta)
+            (list (cons 'generateSessionTitle t)))
+          (when message-id (agent-shell--fork-message-meta message-id))))
+
+(cl-defun agent-shell--initiate-session-fork-by-id (&key session-id message-id shell-buffer
+                                                         on-session-init)
+  "Fork session SESSION-ID with SHELL-BUFFER and ON-SESSION-INIT.
+MESSAGE-ID, when given, forks up to that message rather than the
+session's latest turn; see `agent-shell--fork-message-meta'."
   (agent-shell--update-bootstrapping-fragment
    :state (agent-shell--state)
    :block-id "starting"
@@ -10043,7 +12696,9 @@ the shell (see `agent-shell--fail-shell')."
              :session-id session-id
              :cwd (agent-shell--resolve-path (agent-shell-cwd))
              :mcp-servers (agent-shell--mcp-servers)
-             :meta (map-nested-elt (agent-shell--state) '(:agent-config :session-meta))
+             :meta (agent-shell--fork-request-meta
+                    (map-nested-elt (agent-shell--state) '(:agent-config :session-meta))
+                    message-id)
              :system-prompt (agent-shell--system-prompt))
    :buffer (current-buffer)
    :on-success (lambda (acp-fork-response)
@@ -10090,25 +12745,89 @@ the shell (see `agent-shell--fail-shell')."
                 :shell-buffer shell-buffer
                 :failure (format "Couldn't fork session %s" session-id))))
 
+;;;; AIR session index
+
+;; The AIR session index (claude-agent-acp's `sessionIndex') carries
+;; `session/list' options in the request's `_meta.jetbrains.air'.  These
+;; are expected to become standard ACP fields; keep them together here.
+
+(defun agent-shell--session-index-list-options (archived)
+  "Return the AIR `session/list' options listing ARCHIVED sessions.
+
+ARCHIVED is nil (the agent's default, unarchived only), \"unarchived\",
+\"archived\" or \"all\".  `includeWorktrees' follows
+`agent-shell-session-list-include-worktrees' and is omitted when nil,
+since nil would serialize as {} rather than false, which the agent
+rejects.
+
+  (let ((agent-shell-session-list-include-worktrees t))
+    (agent-shell--session-index-list-options \"all\"))
+  ;; => ((limit . 200) (includeWorktrees . t) (archived . \"all\"))"
+  `((limit . 200)
+    ,@(when agent-shell-session-list-include-worktrees
+        '((includeWorktrees . t)))
+    ,@(when archived `((archived . ,archived)))))
+
+(cl-defun agent-shell--make-session-list-request (&key cwd cursor index-options)
+  "Return a `session/list' request for CWD, starting at CURSOR.
+
+Produces the same request as `acp-make-session-list-request', plus the
+AIR session index's list options when INDEX-OPTIONS is non-nil (see
+`agent-shell--session-index-list-options').  Built here rather than in
+acp.el so that agent-shell need not wait on an acp.el release.  The
+agent binds a cursor to the options it was issued for, so every page
+must carry the same INDEX-OPTIONS.
+
+  (agent-shell--make-session-list-request :cwd \"/tmp/\")
+  ;; => ((:method . \"session/list\")
+  ;;     (:params (cwd . \"/tmp\")))
+
+  (agent-shell--make-session-list-request
+   :cwd \"/tmp/\" :cursor \"c\" :index-options \='((limit . 200)))
+  ;; => ((:method . \"session/list\")
+  ;;     (:params (cwd . \"/tmp\") (cursor . \"c\")
+  ;;              (_meta (jetbrains (air (version . 1)
+  ;;                                     (list (limit . 200)))))))"
+  (unless cwd
+    (error ":cwd is required"))
+  `((:method . "session/list")
+    ;; directory-file-name removes any trailing /
+    (:params . ((cwd . ,(directory-file-name (expand-file-name cwd)))
+                ,@(when cursor `((cursor . ,cursor)))
+                ,@(when index-options
+                    `((_meta . ((jetbrains . ((air . ((version . 1)
+                                                      (list . ,index-options)))))))))))))
+
 (cl-defun agent-shell--list-sessions (&key state cwd buffer cursor seen-cursors
-                                           sessions
+                                           sessions archived index-options
                                            (page-limit agent-shell-session-list-page-limit)
                                            on-success on-failure)
   "Fetch all session/list pages for CWD using STATE and BUFFER.
 
-CURSOR, SEEN-CURSORS, and SESSIONS carry pagination state between
-requests.  SEEN-CURSORS also counts the pages fetched so far: every page
-past the first is reached through exactly one cursor, so this request is
-for page (1+ (length SEEN-CURSORS)).  PAGE-LIMIT is nil to fetch all
+When STATE has `:supports-session-index', the request asks the agent for
+pages of up to 200 sessions, ordered by last prompt, filtered by
+ARCHIVED (nil, \"unarchived\", \"archived\" or \"all\"; see
+`agent-shell--session-index-list-options').  Otherwise ARCHIVED is
+ignored and the agent lists its default sessions.
+
+CURSOR, SEEN-CURSORS, SESSIONS and INDEX-OPTIONS carry pagination state
+between requests; INDEX-OPTIONS is computed on the first page and resent
+unchanged, since the agent rejects a cursor with other options.
+SEEN-CURSORS also counts the pages fetched so far: every page past the
+first is reached through exactly one cursor, so this request is for
+page (1+ (length SEEN-CURSORS)).  PAGE-LIMIT is nil to fetch all
 pages, or a positive integer limiting the number of requests.  Call
 ON-SUCCESS with the fetched sessions when the agent omits `nextCursor'
 or PAGE-LIMIT is reached.  Call ON-FAILURE with the ACP error and raw
 message when a request fails or the agent repeats a cursor."
   (agent-shell--validate-session-list-page-limit page-limit)
+  (when (and (not cursor) (map-elt state :supports-session-index))
+    (setq index-options (agent-shell--session-index-list-options archived)))
   (agent-shell--send-request
    :state state
    :client (map-elt state :client)
-   :request (acp-make-session-list-request :cwd cwd :cursor cursor)
+   :request (agent-shell--make-session-list-request
+             :cwd cwd :cursor cursor :index-options index-options)
    :buffer buffer
    :on-success
    (lambda (acp-response)
@@ -10131,18 +12850,22 @@ message when a request fails or the agent repeats a cursor."
           :cursor next-cursor
           :seen-cursors (cons next-cursor seen-cursors)
           :sessions all-sessions
+          :archived archived
+          :index-options index-options
           :page-limit page-limit
           :on-success on-success
           :on-failure on-failure)))))
    :on-failure on-failure))
 
-(cl-defun agent-shell--select-session-via-function (&key acp-sessions)
+(cl-defun agent-shell--select-session-via-function (&key acp-sessions offer-archived)
   "Return the session `agent-shell-session-strategy' picks from ACP-SESSIONS.
 
 The strategy must be a function.  Returns a session alist to load, nil
-to start a new session, or `:other-shell' (see
+to start a new session, or a picker keyword such as `:other-shell' (see
 `agent-shell--prompt-select-session').  A session ID not found in
 ACP-SESSIONS yields a minimal alist holding just its `sessionId'.
+OFFER-ARCHIVED is passed to `agent-shell--prompt-select-session' when
+the function returns `prompt'.
 
 For example, with a function returning (session-id . \"abc\"):
 
@@ -10152,7 +12875,7 @@ For example, with a function returning (session-id . \"abc\"):
                   (list (cons :sessions acp-sessions)))
     ('new nil)
     ('latest (seq-first acp-sessions))
-    ('prompt (agent-shell--prompt-select-session acp-sessions))
+    ('prompt (agent-shell--prompt-select-session acp-sessions offer-archived))
     (`(session-id . ,(and id (pred stringp)))
      (or (seq-find (lambda (acp-session)
                      (equal (map-elt acp-session 'sessionId) id))
@@ -10162,35 +12885,56 @@ For example, with a function returning (session-id . \"abc\"):
      (user-error "`agent-shell-session-strategy' function returned an unsupported value: %S"
                  result))))
 
-(cl-defun agent-shell--initiate-session-list-and-load (&key shell-buffer on-session-init)
-  "Try loading latest existing session with SHELL-BUFFER and ON-SESSION-INIT."
+(cl-defun agent-shell--initiate-session-list-and-load (&key shell-buffer on-session-init archived)
+  "Try loading latest existing session with SHELL-BUFFER and ON-SESSION-INIT.
+
+ARCHIVED is passed to `agent-shell--list-sessions'.  With the session
+index, the picker offers to list archived sessions too, which calls this
+again with ARCHIVED \"all\"."
   (with-current-buffer (map-elt (agent-shell--state) :buffer)
     (agent-shell--update-bootstrapping-fragment
      :state (agent-shell--state)
      :block-id "starting"
-     :body "\n\nLooking for existing sessions..."
+     :body (if archived
+               "\n\nLooking for archived sessions too..."
+             "\n\nLooking for existing sessions...")
      :append t))
   (agent-shell--emit-event :event 'session-list)
   (agent-shell--list-sessions
    :state (agent-shell--state)
    :cwd (agent-shell--resolve-path (agent-shell-cwd))
    :buffer (current-buffer)
+   :archived archived
    :on-success (lambda (acp-sessions)
-                 (let ((acp-sessions (agent-shell--sort-sessions-by-recency acp-sessions)))
+                 ;; The session index already orders by last prompt, which
+                 ;; re-sorting by `updatedAt' would undo.
+                 (let ((acp-sessions (if (map-elt (agent-shell--state) :supports-session-index)
+                                         acp-sessions
+                                       (agent-shell--sort-sessions-by-recency acp-sessions))))
                    (condition-case nil
                        (let* ((acp-session
                                (pcase agent-shell-session-strategy
                                  ('new-deferred nil)
                                  ('new nil)
                                  ('latest (seq-first acp-sessions))
-                                 ('prompt (agent-shell--prompt-select-session acp-sessions))
+                                 ('prompt (agent-shell--prompt-select-session
+                                           acp-sessions
+                                           (and (map-elt (agent-shell--state) :supports-session-index)
+                                                (not archived))))
                                  ((pred functionp)
                                   (agent-shell--select-session-via-function
-                                   :acp-sessions acp-sessions))
+                                   :acp-sessions acp-sessions
+                                   :offer-archived (and (map-elt (agent-shell--state) :supports-session-index)
+                                                        (not archived))))
                                  (_ (message "Unknown session strategy '%s', starting a new session"
                                              agent-shell-session-strategy)
                                     nil))))
-                         (unless (eq acp-session :other-shell)
+                         (when (eq acp-session :show-archived)
+                           (agent-shell--initiate-session-list-and-load
+                            :shell-buffer shell-buffer
+                            :on-session-init on-session-init
+                            :archived "all"))
+                         (unless (memq acp-session '(:other-shell :show-archived))
                            (let ((acp-session-id (and acp-session
                                                       (map-elt acp-session 'sessionId))))
                              (agent-shell--emit-event
@@ -10215,7 +12959,7 @@ For example, with a function returning (session-id . \"abc\"):
                                    (when (and use-load
                                               (agent-shell--has-pending-restore-p (agent-shell--state)))
                                      (map-put! (agent-shell--state) :pending-restore
-                                               (agent-shell--make-pending-restore)))
+                                               (agent-shell--make-pending-restore acp-session-id)))
                                    (agent-shell--send-request
                                     :state (agent-shell--state)
                                     :client (map-elt (agent-shell--state) :client)
@@ -10837,6 +13581,7 @@ Does nothing if TITLE is empty or matches the current value."
              (not (string-empty-p title))
              (not (equal (map-nested-elt agent-shell--state '(:session :title)) title)))
     (map-put! (map-elt agent-shell--state :session) :title title)
+    (agent-shell--update-transcript-title title)
     (when (derived-mode-p 'agent-shell-mode)
       (agent-shell--update-header-and-mode-line))
     (when-let* ((viewport-buffer
@@ -10851,20 +13596,23 @@ Does nothing if TITLE is empty or matches the current value."
 (defun agent-shell--refresh-session-title (&optional _event)
   "Refresh `(:session :title)' by fetching from agent.
 
-Sends a `session/list' ACP request and writes any non-empty `title'
-field on the matching session via `agent-shell--set-session-title'.  Agents
-that don't supply a title (e.g. Claude Code) are no-ops; the seeded
-first-prompt title is left in place.
-
-Does nothing if the agent doesn't advertise the `list' session
-capability, since the `session/list' request would otherwise fail."
-  (when-let* ((_ (map-elt agent-shell--state :supports-session-list))
+Use `_session/batch_get' when advertised, otherwise `session/list'.
+Write a non-empty title on the matching session via
+`agent-shell--set-session-title'.  If no matching title is returned,
+leave the existing title in place."
+  (when-let* ((_ (or (map-elt agent-shell--state :supports-session-batch-get)
+                      (map-elt agent-shell--state :supports-session-list)))
               (client (map-elt agent-shell--state :client))
               (session-id (map-nested-elt agent-shell--state '(:session :id))))
     (acp-send-request
      :client client
-     :request (acp-make-session-list-request
-               :cwd (agent-shell--resolve-path default-directory))
+     :request (if (map-elt agent-shell--state :supports-session-batch-get)
+                  `((:method . "_session/batch_get")
+                    (:params . ((sessionIds . [,session-id]))))
+                (agent-shell--make-session-list-request
+                 :cwd (agent-shell--resolve-path default-directory)
+                 :index-options (when (map-elt agent-shell--state :supports-session-index)
+                                  (agent-shell--session-index-list-options nil))))
      :buffer (current-buffer)
      :on-success
      (lambda (acp-response)
@@ -10928,7 +13676,7 @@ reads the buffer's prompt capabilities."
     (agent-shell--emit-event :event 'input-submitted
                              :data (list (cons :prompt (substring-no-properties expanded-prompt))))
 
-    (map-put! agent-shell--state :last-entry-type nil)
+    (agent-shell--activity-group-note-entry-type agent-shell--state nil)
 
     ;; Seed the session title with the first user prompt so consumers
     ;; (e.g. agent-shell-manager) have something to display before any
@@ -10971,16 +13719,16 @@ reads the buffer's prompt capabilities."
                    ;; a session prompt request is finished, unless
                    ;; their updates are still arriving out of turn.
                    ;; Avoid accumulating them unnecessarily.
-                   (map-put! (agent-shell--state) :tool-calls
-                             (agent-shell--unfinished-tool-calls
-                              :tool-calls (map-elt (agent-shell--state) :tool-calls)))
+                   (agent-shell--forget-turn-tool-calls (agent-shell--state))
                    (agent-shell-elicitation--clear :state (agent-shell--state))
                    ;; The turn is over, so nothing is active any more: fold
                    ;; the last activity group `latest' left expanded.
                    (agent-shell--collapse-expanded-activity-group (agent-shell--state))
                    ;; Extract usage information from response
                    (when (map-elt acp-response 'usage)
-                     (agent-shell--save-usage :state (agent-shell--state) :acp-usage (map-elt acp-response 'usage)))
+                     (agent-shell--save-usage :state (agent-shell--state)
+                                               :acp-usage (map-elt acp-response 'usage)
+                                               :acp-meta (map-elt acp-response '_meta)))
                    (let ((success (equal (map-elt acp-response 'stopReason)
                                          "end_turn")))
                      ;; Display usage box at end of turn if enabled and data available
@@ -11057,9 +13805,7 @@ Continue?" (agent-shell--prompt-queue-summary)))
                     :file-path agent-shell--transcript-file)
                    ;; The turn is over, so tidy up its tool calls and
                    ;; forms just as a successful turn does.
-                   (map-put! agent-shell--state :tool-calls
-                             (agent-shell--unfinished-tool-calls
-                              :tool-calls (map-elt agent-shell--state :tool-calls)))
+                   (agent-shell--forget-turn-tool-calls agent-shell--state)
                    (agent-shell-elicitation--clear :state agent-shell--state)
                    ;; An interrupted turn leaves no group active either.
                    (agent-shell--collapse-expanded-activity-group agent-shell--state)
@@ -12098,9 +14844,7 @@ MESSAGE-TEXT: Optional message to display after sending the response."
   ;; function may be invoked from a viewport buffer.
   (with-current-buffer (map-elt state :buffer)
     ;; Hide permission after sending response.
-    ;; block-id must be the same as the one used as
-    ;; agent-shell--update-fragment param by "session/request_permission".
-    (agent-shell--delete-fragment :state state :block-id (format "permission-%s" tool-call-id))
+    (agent-shell--delete-permission-fragment state tool-call-id)
     ;; Note: Tool call data is no longer deleted here intentionally.
     ;; Subsequent tool_call_update notifications still need the data.
     ;; It gets cleared at end of turn once its group finishes.
@@ -12110,7 +14854,11 @@ MESSAGE-TEXT: Optional message to display after sending the response."
     (when-let* ((tool-calls (map-elt state :tool-calls))
                 (tool-call (map-elt tool-calls tool-call-id)))
       (map-put! tool-calls tool-call-id
-                (map-delete tool-call :permission-request-id)))
+                (map-delete tool-call :permission-request-id))
+      ;; A subagent's row read "Needs approval" until now.
+      (when-let* ((row (agent-shell--subagent-row-at
+                        state (map-elt tool-call :subagent-session-id))))
+        (agent-shell--refresh-subagent-row state row)))
     (agent-shell--cancel-idle-timer)
     (agent-shell--emit-event
      :event 'permission-response
@@ -12486,6 +15234,8 @@ Returns an alist with insertion details or nil otherwise:
             (when (and (shell-maker-busy)
                        (or submit (not (agent-shell--prompt-input-start))))
               (user-error "Busy, try later"))
+            (when submit
+              (agent-shell--ensure-session-not-archived))
             (save-excursion
               (save-restriction
                 (goto-char insert-start)
@@ -13397,6 +16147,9 @@ Shows \" ⧉\" when a command prefix is used."
                                                      map))))
             (when-let* ((indicator (agent-shell--context-usage-indicator)))
               (concat " ➤ " indicator))
+            (when-let* ((indicator (agent-shell--rate-limit-indicator
+                                    (map-elt (agent-shell--state) :usage))))
+              (concat " ➤ " indicator))
             (agent-shell--busy-indicator-frame))))
 
 (defun agent-shell--setup-modeline ()
@@ -13845,14 +16598,19 @@ For example:
    (\"started\" . (26951 3205 123456 0))
    (\"working_directory\" . \"/path/to/project/\")
    (\"session_id\" . \"4526d669-3d57-4e2c-a739-9dc0b82f1775\")
-   (\"model\" . \"default\"))"
+   (\"model\" . \"default\")
+   (\"title\" . \"Fix the login redirect\"))"
   (list (cons "agent" (or (map-nested-elt agent-shell--state '(:agent-config :mode-line-name))
                           (map-nested-elt agent-shell--state '(:agent-config :buffer-name))
                           "Unknown Agent"))
         (cons "started" (current-time))
         (cons "working_directory" (agent-shell-cwd))
         (cons "session_id" (map-nested-elt agent-shell--state '(:session :id)))
-        (cons "model" (map-nested-elt agent-shell--state '(:session :model-id)))))
+        (cons "model" (map-nested-elt agent-shell--state '(:session :model-id)))
+        ;; Seeded from the first prompt before the file exists, so write
+        ;; whatever the session has.
+        (cons "title" (agent-shell--transcript-title-line
+                       (map-nested-elt agent-shell--state '(:session :title))))))
 
 (defun agent-shell--ensure-transcript-file ()
   "Return the transcript file path, creating it with header if needed.
@@ -13982,6 +16740,112 @@ followed by the body of SESSION-ID's transcript."
           (insert frontmatter)
           (write-region nil nil file nil 'no-message))
         (message "Created %s" (agent-shell--shorten-paths file t))))))
+
+(defun agent-shell--transcript-title-line (title)
+  "Return TITLE as a transcript header field holds it, or nil when blank.
+
+A title seeded from a prompt can span lines while a header field
+cannot, so only its first line is kept, trimmed.
+
+For example, \"  Fix the reader\\nand more\" returns \"Fix the reader\"."
+  (let ((line (string-trim (car (split-string (or title "") "\n")))))
+    (unless (string-empty-p line)
+      line)))
+
+(defun agent-shell--set-transcript-title-in-text (text title)
+  "Return TEXT with the transcript header's title set to TITLE.
+
+In a header written as YAML frontmatter (see
+`agent-shell--make-transcript-frontmatter'), the title is the `title'
+key.  The frontmatter opens with a `---' line and ends at the next one.
+In an older Markdown header, the title is the `**Title:**' field, and
+the header ends at the `---' separator, or at the first speaker heading
+when a transcript has no separator.
+
+Replaces the title when the header already has one, otherwise inserts
+it as the header's last field.  Only the header is searched: the body
+quotes transcript headers verbatim whenever an agent echoes a file or
+an older transcript, and those lines must be left alone.
+
+TITLE is reduced to its first line, since a title seeded from a prompt
+can span lines while a header field cannot.  TEXT is returned unchanged
+when TITLE is blank.
+
+For example:
+
+  (agent-shell--set-transcript-title-in-text
+   \"**Agent:** Claude\\n\\n---\\n\" \"Fix the reader\")
+    => \"**Agent:** Claude\\n**Title:** Fix the reader\\n\\n---\\n\""
+  (if-let* ((title (agent-shell--transcript-title-line title)))
+      (with-temp-buffer
+        (insert text)
+        (if-let* ((frontmatter-end
+                   (save-excursion
+                     (goto-char (point-min))
+                     (and (looking-at "---[ \t]*$")
+                          (progn (forward-line 1) t)
+                          (re-search-forward "^---[ \t]*$" nil t)
+                          (match-beginning 0))))
+                  (field (format "title: %s" (json-encode-string title))))
+            (progn
+              (goto-char (point-min))
+              (if (re-search-forward "^title:.*$" frontmatter-end t)
+                  (replace-match field t t)
+                (goto-char frontmatter-end)
+                (insert field "\n")))
+          (let ((header-end (save-excursion
+                              (goto-char (point-min))
+                              (cond
+                               ((re-search-forward "^---[ \t]*$" nil t)
+                                (match-beginning 0))
+                               ((progn
+                                  (goto-char (point-min))
+                                  (re-search-forward "^## " nil t))
+                                (match-beginning 0))
+                               (t (point-max))))))
+            (goto-char (point-min))
+            (if (re-search-forward "^\\*\\*Title:\\*\\*.*$" header-end t)
+                (replace-match (format "**Title:** %s" title) t t)
+              (goto-char header-end)
+              (skip-chars-backward " \t\n")
+              (if (bolp)
+                  (insert (format "**Title:** %s\n" title))
+                (insert (format "\n**Title:** %s" title))))))
+        (buffer-string))
+    text))
+
+(defun agent-shell--update-transcript-title (title)
+  "Write TITLE into the transcript header of the current buffer's file.
+
+Does nothing when transcripts are disabled, when TITLE is blank, or
+when the transcript file does not exist yet.  Rewrites the whole file,
+which is why it is only called when a title actually changes: agents
+supply one generated title per session and users rename by hand.
+
+The file is written back with the coding system it was read with.  Tool
+output puts null bytes into transcripts, and Emacs reads such a file
+with `no-conversion', so the buffer holds raw bytes; writing without
+naming that coding system again would ask the user to choose one and
+re-encode the file."
+  (when-let* ((filepath agent-shell--transcript-file)
+              ((stringp title))
+              ((not (string-empty-p (string-trim title))))
+              ((file-exists-p filepath)))
+    (condition-case err
+        (with-temp-buffer
+          (insert-file-contents filepath)
+          (let* ((coding (or last-coding-system-used
+                             buffer-file-coding-system))
+                 (text (buffer-string))
+                 (updated (agent-shell--set-transcript-title-in-text
+                           text title)))
+            (unless (equal text updated)
+              (erase-buffer)
+              (insert updated)
+              (let ((coding-system-for-write coding))
+                (write-region nil nil filepath nil 'no-message)))))
+      (error
+       (message "Failed to write transcript title: %S" err)))))
 
 (defun agent-shell--indent-markdown-headers (text)
   "Indent markdown headers in TEXT by 2 levels for transcript hierarchy.
