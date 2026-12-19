@@ -3231,6 +3231,70 @@ first, or the next `agent-shell-viewport-reply' restores them."
               (should-not agent-shell-viewport--compose-snapshot)))
         (kill-buffer viewport-buffer)))))
 
+(ert-deftest agent-shell-viewport-search-history-from-view-mode-test ()
+  "Test `agent-shell-viewport-search-history' composes from a history page.
+
+The chosen prompt goes into the compose page, at the parked draft's point
+when there is one.  Quitting the search leaves the history page and the
+parked draft as they were."
+  (dolist (case '((:snapshot ((:content . "my draft") (:location . 4))
+                   :choice "old prompt"
+                   :expected "my old promptdraft")
+                  (:snapshot nil :choice "old prompt" :expected "old prompt")
+                  (:snapshot ((:content . "my draft") (:location . 4))
+                   :choice quit)))
+    (let ((shell-buffer (generate-new-buffer " *agent-shell shell*"))
+          (viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
+          (choice (plist-get case :choice))
+          (candidates nil))
+      (unwind-protect
+          (progn
+            (with-current-buffer shell-buffer
+              (setq-local comint-input-ring (make-ring 5))
+              (ring-insert comint-input-ring "old prompt")
+              (ring-insert comint-input-ring ""))
+            (with-current-buffer viewport-buffer
+              (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                         (lambda (&rest _) nil))
+                        ((symbol-function 'agent-shell-viewport--shell-buffer)
+                         (lambda (&rest _) shell-buffer))
+                        ((symbol-function 'agent-shell-viewport--position)
+                         (lambda (&rest _) '((:current . 1) (:total . 1))))
+                        ((symbol-function 'agent-shell-viewport--recenter)
+                         (lambda (&rest _) nil))
+                        ((symbol-function 'agent-shell-viewport--initialize)
+                         (lambda (&rest _)
+                           (let ((inhibit-read-only t))
+                             (erase-buffer))))
+                        ((symbol-function 'completing-read)
+                         (lambda (_prompt collection &rest _)
+                           (setq candidates collection)
+                           (if (eq choice 'quit)
+                               (signal 'quit nil)
+                             choice))))
+                (agent-shell-viewport-view-mode)
+                (let ((inhibit-read-only t))
+                  (insert "page text"))
+                (setq agent-shell-viewport--compose-snapshot
+                      (plist-get case :snapshot))
+                (if (eq choice 'quit)
+                    (progn
+                      (should (eq (condition-case nil
+                                      (agent-shell-viewport-search-history)
+                                    (quit 'quit))
+                                  'quit))
+                      (should (derived-mode-p 'agent-shell-viewport-view-mode))
+                      (should (equal (buffer-string) "page text"))
+                      (should (equal agent-shell-viewport--compose-snapshot
+                                     (plist-get case :snapshot))))
+                  (agent-shell-viewport-search-history)
+                  (should (equal candidates '("old prompt")))
+                  (should (derived-mode-p 'agent-shell-viewport-edit-mode))
+                  (should (equal (buffer-string) (plist-get case :expected)))
+                  (should-not agent-shell-viewport--compose-snapshot)))))
+        (kill-buffer viewport-buffer)
+        (kill-buffer shell-buffer)))))
+
 (ert-deftest agent-shell-viewport-compose-send-and-dismiss-test ()
   "Composed prompts are sent, cleared, and dismissed or kept.
 
@@ -3666,6 +3730,57 @@ index 0000000..0000000 100644
                       (:name . "Model 3")
                       (:description . nil)
                       (:group . "Other")))))))
+
+(ert-deftest agent-shell--normalize-config-options-reasoning-efforts-test ()
+  "Test `agent-shell--normalize-config-options' keeps each model's effort levels.
+claude-agent-acp names them at `_meta.jetbrains.air.reasoningEfforts' on
+each `model' option entry for AIR clients."
+  (let* ((options (agent-shell--normalize-config-options
+                   [((id . "model")
+                     (category . "model")
+                     (type . "select")
+                     (currentValue . "opus")
+                     (options . [((value . "opus")
+                                  (name . "Opus 5.5")
+                                  (_meta . ((jetbrains . ((air . ((version . 1)
+                                                                  (reasoningEfforts . ((values . ["low" "medium" "high" "xhigh" "max"])
+                                                                                       (recommended . "medium"))))))))))
+                                 ((value . "claude-haiku-4-5-20251001")
+                                  (name . "Haiku 4.5"))]))
+                    ((id . "pick")
+                     (type . "select")
+                     (options . [((group . "g")
+                                  (name . "G")
+                                  (options . [((value . "sonnet")
+                                               (name . "Sonnet")
+                                               (_meta . ((jetbrains . ((air . ((reasoningEfforts . ((values . ["low" "max"])
+                                                                                                    (recommended . "low"))))))))))]))]))]))
+         (models (agent-shell--config-option-as-models (car options))))
+    (should (equal (map-elt (car (map-elt (car options) :options)) :reasoning-efforts)
+                   '("low" "medium" "high" "xhigh" "max")))
+    (should (equal (map-elt (car (map-elt (cadr options) :options)) :reasoning-efforts)
+                   '("low" "max")))
+    ;; An entry without the key gets none, so other agents' alists are unchanged.
+    (should-not (assq :reasoning-efforts (cadr (map-elt (car options) :options))))
+    (should (equal (map-elt (car models) :reasoning-efforts)
+                   '("low" "medium" "high" "xhigh" "max")))
+    (should-not (assq :reasoning-efforts (cadr models)))))
+
+(ert-deftest agent-shell--model-choices-test ()
+  "Test `agent-shell--model-choices' shows effort levels only when known."
+  ;; No model names effort levels: no effort column.
+  (should (equal (agent-shell--model-choices
+                  '(((:model-id . "a") (:name . "Alpha"))
+                    ((:model-id . "bb") (:name . "B"))))
+                 '(("Alpha  (a)" . "a")
+                   ("B      (bb)" . "bb"))))
+  ;; Some do: each row lists its levels, and a model without any says so.
+  (should (equal (agent-shell--model-choices
+                  '(((:model-id . "opus") (:name . "Opus")
+                     (:reasoning-efforts . ("low" "medium" "high" "xhigh" "max")))
+                    ((:model-id . "haiku") (:name . "Haiku"))))
+                 '(("Opus   (opus)   effort: low/medium/high/xhigh/max" . "opus")
+                   ("Haiku  (haiku)  no effort levels" . "haiku")))))
 
 (ert-deftest agent-shell--config-option-value-choices-test ()
   "Test `agent-shell--config-option-value-choices'."
@@ -7095,6 +7210,245 @@ so the command must not append a second time."
         (when-let ((vp (get-buffer " *test-shell* [viewport]")))
           (kill-buffer vp))))))
 
+(ert-deftest agent-shell-viewport-minibuffer-reply-appends-to-draft-test ()
+  "With `agent-shell-viewport-reply-style' `minibuffer', a reply is read
+from the minibuffer and appended to the parked draft.
+
+The selected text goes in as a block quote ahead of the reply, so
+replies to several parts of a response add up in one draft while the
+page stays shown.  Quitting, or an empty reply with nothing selected,
+leaves the draft alone."
+  (dolist (case `((:snapshot ((:content . "my draft") (:location . 3))
+                   :region (1 . 5) :input "why?"
+                   :expected ,(concat "my draft\n\n> page\n\nwhy?"))
+                  (:snapshot nil :region (1 . 5) :input ""
+                   :expected "> page")
+                  (:snapshot nil :input "hi" :expected "hi")
+                  (:snapshot ((:content . "my draft") (:location . 3))
+                   :input "")
+                  (:snapshot ((:content . "my draft") (:location . 3))
+                   :input quit)))
+    (let ((shell-buffer (generate-new-buffer " *agent-shell shell*"))
+          (viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
+          (input (plist-get case :input))
+          (agent-shell-viewport-reply-style 'minibuffer))
+      (unwind-protect
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                       (lambda (&rest _) nil))
+                      ((symbol-function 'agent-shell-viewport--shell-buffer)
+                       (lambda (&rest _) shell-buffer))
+                      ((symbol-function 'agent-shell--prompt-queue-read)
+                       (lambda (&rest _)
+                         (if (eq input 'quit)
+                             (signal 'quit nil)
+                           input))))
+              (agent-shell-viewport-view-mode)
+              (let ((inhibit-read-only t))
+                (insert "page text"))
+              (setq agent-shell-viewport--compose-snapshot
+                    (plist-get case :snapshot))
+              (when-let* ((region (plist-get case :region)))
+                (setq-local transient-mark-mode t)
+                (set-mark (car region))
+                (goto-char (cdr region))
+                (activate-mark))
+              (if (eq input 'quit)
+                  (should (eq (condition-case nil
+                                  (agent-shell-viewport-reply)
+                                (quit 'quit))
+                              'quit))
+                (agent-shell-viewport-reply))
+              (should (derived-mode-p 'agent-shell-viewport-view-mode))
+              (should (equal (buffer-string) "page text"))
+              (should-not (region-active-p))
+              (if-let* ((expected (plist-get case :expected)))
+                  (should (equal agent-shell-viewport--compose-snapshot
+                                 `((:content . ,expected)
+                                   (:location . ,(1+ (length expected))))))
+                (should (equal agent-shell-viewport--compose-snapshot
+                               (plist-get case :snapshot))))))
+        (kill-buffer viewport-buffer)
+        (kill-buffer shell-buffer)))))
+
+(ert-deftest agent-shell-viewport-reply-preview-test ()
+  "The preview of quoted text is short and captioned.
+
+It keeps to `agent-shell-viewport--reply-preview-lines' lines, and to
+the rows given, each cut to the width, marks what it leaves out, and
+ends the last line so the prompt starts on its own.  The caption is
+ASCII, so no glyph grows the minibuffer's first row."
+  (let ((agent-shell-viewport--reply-preview-lines 2))
+    (should (equal (substring-no-properties
+                    (agent-shell-viewport--reply-preview "one\ntwo" 20 10))
+                   "Replying to:\n  one\n  two\n"))
+    (should (equal (substring-no-properties
+                    (agent-shell-viewport--reply-preview "one\ntwo\nthree" 20 10))
+                   "Replying to:\n  one\n  two\n  …\n"))
+    (should (equal (substring-no-properties
+                    (agent-shell-viewport--reply-preview "a long line here" 8 10))
+                   "Replying to:\n  a lon…\n"))
+    (should (eq (get-text-property
+                 0 'face (agent-shell-viewport--reply-preview "one" 20 10))
+                'shadow))
+    (should (eq (get-text-property
+                 (length "Replying to:\n")
+                 'face (agent-shell-viewport--reply-preview "one" 20 10))
+                'agent-shell-markdown-blockquote)))
+  ;; Fewer rows than lines: as many lines as fit, then the cut mark.
+  (should (equal (substring-no-properties
+                  (agent-shell-viewport--reply-preview "one\ntwo\nthree" 20 3))
+                 "Replying to:\n  one\n  …\n"))
+  (should (equal (substring-no-properties
+                  (agent-shell-viewport--reply-preview "one" 20 2))
+                 "Replying to:\n  one\n"))
+  ;; No room for a line of text: no preview.
+  (should-not (agent-shell-viewport--reply-preview "one\ntwo" 20 2))
+  (should-not (agent-shell-viewport--reply-preview "one" 20 1)))
+
+(ert-deftest agent-shell-viewport-minibuffer-reply-previews-quote-test ()
+  "A minibuffer reply shows the quoted text above the prompt while reading.
+
+The preview is display-only, so the input read is just the reply."
+  (dolist (case '((:region (1 . 5) :preview "Replying to:\n  page\n")
+                  (:preview nil)))
+    (let ((shell-buffer (generate-new-buffer " *agent-shell shell*"))
+          (viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
+          (agent-shell-viewport-reply-style 'minibuffer)
+          (max-mini-window-height 20)
+          (preview :unread))
+      (unwind-protect
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                       (lambda (&rest _) nil))
+                      ((symbol-function 'agent-shell-viewport--shell-buffer)
+                       (lambda (&rest _) shell-buffer))
+                      ((symbol-function 'agent-shell--prompt-queue-read)
+                       (lambda (&rest _)
+                         (with-temp-buffer
+                           (run-hooks 'minibuffer-setup-hook)
+                           (setq preview
+                                 (seq-some (lambda (overlay)
+                                             (overlay-get overlay 'after-string))
+                                           (overlays-in (point-min) (point-max))))
+                           (insert "why?")
+                           (buffer-string)))))
+              (agent-shell-viewport-view-mode)
+              (let ((inhibit-read-only t))
+                (insert "page text"))
+              (when-let* ((region (plist-get case :region)))
+                (setq-local transient-mark-mode t)
+                (set-mark (car region))
+                (goto-char (cdr region))
+                (activate-mark))
+              (agent-shell-viewport-reply)
+              (should (equal (and preview (substring-no-properties preview))
+                             (plist-get case :preview)))))
+        (kill-buffer viewport-buffer)
+        (kill-buffer shell-buffer)))))
+
+(ert-deftest agent-shell-viewport-minibuffer-reply-send-test ()
+  "Keys in a minibuffer reply add it to the draft and send the draft.
+
+\\`C-c C-c' sends as the compose page's does, and \\`M-RET' through
+the override route, as there.  With no draft and no reply there is
+nothing to send."
+  (dolist (case `((:key "C-c C-c" :input "why?" :sent compose-send
+                   :expected ,(concat "my draft\n\n> page\n\nwhy?"))
+                  (:key "M-RET" :input "why?" :sent compose-send-override
+                   :expected ,(concat "my draft\n\n> page\n\nwhy?"))
+                  (:key "C-c C-c" :input "" :no-draft t :no-region t)))
+    (let ((shell-buffer (generate-new-buffer " *agent-shell shell*"))
+          (viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
+          (agent-shell-viewport-reply-style 'minibuffer)
+          (sent nil))
+      (unwind-protect
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                       (lambda (&rest _) nil))
+                      ((symbol-function 'agent-shell-viewport--shell-buffer)
+                       (lambda (&rest _) shell-buffer))
+                      ((symbol-function 'agent-shell-viewport--position)
+                       (lambda (&rest _) '((:current . 1) (:total . 1))))
+                      ((symbol-function 'agent-shell-viewport--recenter)
+                       (lambda (&rest _) nil))
+                      ((symbol-function 'agent-shell-viewport--initialize)
+                       (lambda (&rest _)
+                         (let ((inhibit-read-only t))
+                           (erase-buffer))))
+                      ((symbol-function 'exit-minibuffer) #'ignore)
+                      ((symbol-function 'agent-shell--prompt-queue-read)
+                       (lambda (&rest _)
+                         (with-temp-buffer
+                           (run-hooks 'minibuffer-setup-hook)
+                           (insert (plist-get case :input))
+                           (call-interactively (key-binding (kbd (plist-get case :key))))
+                           (buffer-string))))
+                      ((symbol-function 'agent-shell-viewport-compose-send)
+                       (lambda (&rest _)
+                         (setq sent (list 'compose-send (buffer-string)))))
+                      ((symbol-function 'agent-shell-viewport-compose-send-override)
+                       (lambda (&rest _)
+                         (setq sent (list 'compose-send-override (buffer-string))))))
+              (agent-shell-viewport-view-mode)
+              (let ((inhibit-read-only t))
+                (insert "page text"))
+              (unless (plist-get case :no-draft)
+                (setq agent-shell-viewport--compose-snapshot
+                      '((:content . "my draft") (:location . 3))))
+              (unless (plist-get case :no-region)
+                (setq-local transient-mark-mode t)
+                (set-mark 1)
+                (goto-char 5)
+                (activate-mark))
+              (if (plist-get case :sent)
+                  (progn
+                    (agent-shell-viewport-reply)
+                    (should (equal (car sent) (plist-get case :sent)))
+                    (should (equal (substring-no-properties (cadr sent))
+                                   (plist-get case :expected))))
+                (should-error (agent-shell-viewport-reply) :type 'user-error)
+                (should-not sent))))
+        (kill-buffer viewport-buffer)
+        (kill-buffer shell-buffer)))))
+
+(ert-deftest agent-shell-viewport-reply-prefix-uses-the-other-style-test ()
+  "A prefix argument replies in the style `agent-shell-viewport-reply-style'
+does not name.
+
+With the minibuffer style, it is how the compose page opens on the
+draft the minibuffer replies added up to."
+  (let ((shell-buffer (generate-new-buffer " *agent-shell shell*"))
+        (viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
+        (agent-shell-viewport-reply-style 'minibuffer))
+    (unwind-protect
+        (with-current-buffer viewport-buffer
+          (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                     (lambda (&rest _) nil))
+                    ((symbol-function 'agent-shell-viewport--shell-buffer)
+                     (lambda (&rest _) shell-buffer))
+                    ((symbol-function 'agent-shell-viewport--position)
+                     (lambda (&rest _) '((:current . 1) (:total . 1))))
+                    ((symbol-function 'agent-shell-viewport--recenter)
+                     (lambda (&rest _) nil))
+                    ((symbol-function 'agent-shell-viewport--initialize)
+                     (lambda (&rest _)
+                       (let ((inhibit-read-only t))
+                         (erase-buffer))))
+                    ((symbol-function 'agent-shell--prompt-queue-read)
+                     (lambda (&rest _) (error "Read from the minibuffer"))))
+            (agent-shell-viewport-view-mode)
+            (let ((inhibit-read-only t))
+              (insert "page text"))
+            (setq agent-shell-viewport--compose-snapshot
+                  '((:content . "my draft") (:location . 9)))
+            (agent-shell-viewport-reply '(4))
+            (should (derived-mode-p 'agent-shell-viewport-edit-mode))
+            (should (equal (buffer-string) "my draft"))
+            (should (= (point) 9))))
+      (kill-buffer viewport-buffer)
+      (kill-buffer shell-buffer))))
+
 (ert-deftest agent-shell-prompt-queue-dwim-restores-compose-snapshot-test ()
   "Test `agent-shell-prompt-queue-dwim' restores a preserved compose draft.
 
@@ -10179,27 +10533,11 @@ than walking back from the newest one."
     (should (equal (map-elt result :snapshot)
                    '((:content . "my draft") (:location . 9))))))
 
-(ert-deftest agent-shell-viewport-previous-page-from-compose-recenters-test ()
-  "Test leaving compose recenters on the restored reading point.
-
-Re-rendering the page resets the window to its top, so without a recenter
-the restored point sits on the window's last line."
-  (let* ((recentered nil)
-         (result (cl-letf (((symbol-function 'agent-shell-viewport--recenter)
-                            (lambda () (setq recentered (point)))))
-                   (agent-shell-viewport-tests--leave-compose
-                    '((:index . 2) (:point . 5))
-                    #'agent-shell-viewport-previous-page))))
-    (should (equal (map-elt result :point) 5))
-    (should (equal recentered 5))))
-
 (defun agent-shell-viewport-tests--reenter-compose (snapshot body)
   "Park SNAPSHOT in a view-mode viewport, call BODY, and report the result.
-Returns an alist of :mode, :content, :point, :recentered (point at the
-`agent-shell-viewport--recenter' call, or nil) and :sent (buffer text when
+Returns an alist of :mode, :content, :point and :sent (buffer text when
 `agent-shell-viewport-compose-send' was called, or nil)."
   (let ((viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
-        (recentered nil)
         (sent nil))
     (unwind-protect
         (with-current-buffer viewport-buffer
@@ -10217,8 +10555,6 @@ Returns an alist of :mode, :content, :point, :recentered (point at the
                      (lambda (&rest _)
                        (let ((inhibit-read-only t))
                          (erase-buffer))))
-                    ((symbol-function 'agent-shell-viewport--recenter)
-                     (lambda () (setq recentered (point))))
                     ((symbol-function 'agent-shell-viewport-compose-send)
                      (lambda (&rest _) (setq sent (buffer-string)))))
             (agent-shell-viewport-view-mode)
@@ -10227,24 +10563,105 @@ Returns an alist of :mode, :content, :point, :recentered (point at the
             `((:mode . ,major-mode)
               (:content . ,(buffer-string))
               (:point . ,(point))
-              (:recentered . ,recentered)
               (:sent . ,sent))))
       (with-current-buffer viewport-buffer
         (setq agent-shell-viewport--clean-up nil))
       (kill-buffer viewport-buffer))))
 
+(defun agent-shell-viewport-tests--window-row (window)
+  "Return the zero-based row of WINDOW's point, counted from its start.
+Counts lines rather than asking `posn-at-point', which is always nil in
+batch mode, where nothing is displayed.  `recenter' still moves the
+window start there, so the count holds without a display."
+  (with-current-buffer (window-buffer window)
+    (count-lines (window-start window)
+                 (save-excursion
+                   (goto-char (window-point window))
+                   (line-beginning-position)))))
+
 (ert-deftest agent-shell-viewport-reply-restores-draft-location-test ()
   "Test `agent-shell-viewport-reply' puts point back where the draft left it.
 
 The draft is parked with its point when compose is left, so coming back
-with nothing to insert resumes there, recentered, rather than at the end."
+with nothing to insert resumes there rather than at the end."
   (let ((result (agent-shell-viewport-tests--reenter-compose
                  '((:content . "first line\nsecond line") (:location . 3))
                  #'agent-shell-viewport-reply)))
     (should (eq (map-elt result :mode) 'agent-shell-viewport-edit-mode))
     (should (equal (map-elt result :content) "first line\nsecond line"))
-    (should (equal (map-elt result :point) 3))
-    (should (equal (map-elt result :recentered) 3))))
+    (should (equal (map-elt result :point) 3))))
+
+(ert-deftest agent-shell-viewport-reply-restores-middle-location-in-window-test ()
+  "Restoring a parked middle point centers it in the actual viewport."
+  (save-window-excursion
+    (let* ((height (window-body-height))
+           (line-count (* 4 height))
+           (content (mapconcat (lambda (line) (format "reply line %d" line))
+                               (number-sequence 0 (1- line-count)) "\n"))
+           (location (with-temp-buffer
+                       (insert content)
+                       (goto-char (point-min))
+                       (forward-line (* 2 height))
+                       (point)))
+           (result (agent-shell-viewport-tests--reenter-compose
+                    `((:content . ,content) (:location . ,location))
+                    (lambda ()
+                      (switch-to-buffer (current-buffer))
+                      (agent-shell-viewport-reply)
+                      (redisplay t)
+                      (should (= (point) location))
+                      (should (= (window-point (selected-window)) location))
+                      (should (<= (abs (- (agent-shell-viewport-tests--window-row
+                                           (selected-window))
+                                          (/ height 2)))
+                                  1))))))
+      (should (= (map-elt result :point) location)))))
+
+(ert-deftest agent-shell-viewport-reply-restores-end-location-in-window-test ()
+  "Restoring a parked end point puts it at the bottom of the viewport."
+  (save-window-excursion
+    (let* ((height (window-body-height))
+           (line-count (* 4 height))
+           (content (mapconcat (lambda (line) (format "reply line %d" line))
+                               (number-sequence 0 (1- line-count)) "\n"))
+           (location (1+ (length content)))
+           (result (agent-shell-viewport-tests--reenter-compose
+                    `((:content . ,content) (:location . ,location))
+                    (lambda ()
+                      (switch-to-buffer (current-buffer))
+                      (agent-shell-viewport-reply)
+                      (redisplay t)
+                      (should (= (point) (point-max)))
+                      (should (= (point) location))
+                      (should (= (window-point (selected-window)) location))
+                      (should (= (agent-shell-viewport-tests--window-row
+                                  (selected-window))
+                                 (1- height)))))))
+      (should (= (map-elt result :point) location)))))
+
+(ert-deftest agent-shell-viewport-reply-long-region-keeps-point-visible-test ()
+  "A selected-region reply keeps point after the quote near the window bottom."
+  (save-window-excursion
+    (agent-shell-viewport-tests--reenter-compose
+     nil
+     (lambda ()
+       (switch-to-buffer (current-buffer))
+       (let ((inhibit-read-only t)
+             (transient-mark-mode t)
+             (height (window-body-height)))
+         (dotimes (n (* 3 height))
+           (insert (format "selected line %d\n" n)))
+         (goto-char (point-min))
+         (push-mark (point-max) t t)
+         (agent-shell-viewport-reply)
+         (should (string-prefix-p "> selected line 0\n" (buffer-string)))
+         (redisplay t)
+         (should (= (point) (point-max)))
+         ;; A row inside the window is what `pos-visible-in-window-p'
+         ;; would check, but that needs a display batch mode lacks.
+         (should (<= (- height 2)
+                     (agent-shell-viewport-tests--window-row (selected-window))
+                     (1- height))))))))
 
 (ert-deftest agent-shell-viewport-quote-reply-leaves-point-after-quote-test ()
   "Test a quoting reply leaves point after the quote, not at the parked point.
@@ -10256,8 +10673,62 @@ what was just added."
                  #'agent-shell-viewport-quote-reply)))
     (should (string-prefix-p "my draft\n\n" (map-elt result :content)))
     (should (string-match-p "the answer" (map-elt result :content)))
-    (should (equal (map-elt result :point) (1+ (length (map-elt result :content)))))
-    (should-not (map-elt result :recentered))))
+    (should (equal (map-elt result :point) (1+ (length (map-elt result :content)))))))
+
+(ert-deftest agent-shell-viewport-quote-reply-quotes-only-agent-messages-test ()
+  "Test a quoting reply quotes the agent's messages and nothing else.
+
+Thoughts, tool calls and a subagent's messages (nested in its row's
+group) stay out of the quote, including their collapsed bodies."
+  (let ((viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]")))
+    (unwind-protect
+        (with-current-buffer viewport-buffer
+          (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                     #'ignore)
+                    ((symbol-function 'agent-shell-viewport--position)
+                     (lambda (&rest _) nil))
+                    ((symbol-function 'agent-shell-viewport--shell-buffer)
+                     (lambda (&rest _) viewport-buffer))
+                    ((symbol-function 'agent-shell-viewport--initialize)
+                     (lambda (&rest _)
+                       (let ((inhibit-read-only t))
+                         (erase-buffer)))))
+            (agent-shell-viewport-view-mode)
+            (let ((inhibit-read-only t))
+              (insert (propertize "the question\n" 'agent-shell-viewport-prompt t))
+              (agent-shell-ui-update-fragment
+               (agent-shell-ui-make-fragment-model
+                :namespace-id "1" :block-id "1-agent_thought_chunk"
+                :label-left "Thinking" :body "secret thought"))
+              (agent-shell-ui-update-fragment
+               (agent-shell-ui-make-fragment-model
+                :namespace-id "1" :block-id "1-agent_message_chunk"
+                :body "First message."))
+              (agent-shell-ui-update-fragment
+               (agent-shell-ui-make-fragment-model
+                :namespace-id "1" :block-id "toolu_1"
+                :label-left "Read" :body "tool output"))
+              (agent-shell-ui-update-fragment
+               (agent-shell-ui-make-fragment-model
+                :namespace-id "1" :block-id "sub-1-agent_message_chunk"
+                :body "subagent message"
+                :group-id "subagent-row" :group-label "Task"))
+              (agent-shell-ui-update-fragment
+               (agent-shell-ui-make-fragment-model
+                :namespace-id "1" :block-id "2-agent_message_chunk"
+                :body "Final "))
+              ;; Streamed as a second chunk of the same message.
+              (agent-shell-ui-update-fragment
+               (agent-shell-ui-make-fragment-model
+                :namespace-id "1" :block-id "2-agent_message_chunk"
+                :body "answer.")
+               :append t))
+            (agent-shell-viewport-quote-reply)
+            (should (equal (buffer-substring-no-properties (point-min) (point-max))
+                           "> First message.\n> \n> Final answer.\n\n"))))
+      (with-current-buffer viewport-buffer
+        (setq agent-shell-viewport--clean-up nil))
+      (kill-buffer viewport-buffer))))
 
 (ert-deftest agent-shell-viewport-reply-n-appends-after-restored-draft-test ()
   "Test `agent-shell-viewport-reply-1' appends its answer at the draft's end.
@@ -10276,7 +10747,7 @@ From view mode the parked draft comes back with the text appended; in
 edit mode the text is appended to the draft.  Either way point lands on
 a blank line after what was appended, and appending again keeps one
 blank line between the two.  With nothing to insert, the
-parked point is restored and recentered.  CONTEXT on a fresh compose (no
+parked point is restored.  CONTEXT on a fresh compose (no
 parked draft) leaves point at the front, to type the prompt above it,
 while APPEND on a fresh compose still leaves point after the text."
   (dolist (case '((view-with-text :append "ctx")
@@ -10290,7 +10761,6 @@ while APPEND on a fresh compose still leaves point after the text."
                   (view-after-append :append "ctx")))
     (let ((viewport-buffer (generate-new-buffer " *test-shell* [viewport]"))
           (shell-buffer (generate-new-buffer " *test-shell*"))
-          (recentered nil)
           result)
       (unwind-protect
           (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
@@ -10305,8 +10775,6 @@ while APPEND on a fresh compose still leaves point after the text."
                      (lambda (&rest _)
                        (let ((inhibit-read-only t))
                          (erase-buffer))))
-                    ((symbol-function 'agent-shell-viewport--recenter)
-                     (lambda () (setq recentered (point))))
                     ((symbol-function 'agent-shell--display-buffer)
                      (lambda (buf) (set-buffer buf))))
             (with-current-buffer viewport-buffer
@@ -10338,8 +10806,7 @@ while APPEND on a fresh compose still leaves point after the text."
               (pcase (car case)
                 ('view-without-text
                  (should (equal (buffer-string) "my draft"))
-                 (should (equal (point) 3))
-                 (should (equal recentered 3)))
+                 (should (equal (point) 3)))
                 ('fresh-with-text
                  (should (equal (buffer-string) "\n\nctx\n\n"))
                  (should (equal (point) (point-max))))
@@ -10360,29 +10827,64 @@ while APPEND on a fresh compose still leaves point after the text."
         (kill-buffer shell-buffer)))))
 
 (ert-deftest agent-shell-viewport--recenter-test ()
-  "Test `agent-shell-viewport--recenter' recenters the showing window on point.
+  "Test recentering at buffer end, in the middle, and when the buffer is hidden.
 
-The window may not be selected, so its own point is moved to the buffer's
-point before recentering; a buffer shown in no window is left alone."
-  (let ((buffer (generate-new-buffer " *recenter-test*"))
-        (recentered nil))
+A hidden buffer must not move an unrelated window.  When shown in a
+nonselected window, point-max belongs on the bottom row and an interior
+point is centered, without changing point."
+  (let* ((buffer (generate-new-buffer " *recenter-test*"))
+         (other-buffer (generate-new-buffer " *recenter-other*"))
+         origin-window viewport-window height point-before)
     (unwind-protect
-        (cl-letf (((symbol-function 'recenter)
-                   (lambda (&rest _) (setq recentered (point)))))
+        (save-window-excursion
+          (setq origin-window (selected-window)
+                viewport-window (split-window-right))
+          (setq height (window-body-height viewport-window))
+          (with-current-buffer other-buffer
+            (dotimes (n (* 4 height))
+              (insert (format "other line %d\n" n))))
+          (set-window-buffer origin-window other-buffer)
+          (set-window-start origin-window
+                            (with-current-buffer other-buffer (point-min)) t)
+          (set-window-point origin-window (with-current-buffer other-buffer (point-max)))
           (with-current-buffer buffer
-            (insert (make-string 200 ?x))
-            (goto-char 50)
+            (dotimes (n (* 4 height))
+              (when (> n 0) (insert "\n"))
+              (insert (format "line %d" n)))
+            (goto-char (point-min))
+            (should-not (get-buffer-window buffer))
+            (let ((unrelated-start (window-start origin-window)))
+              (goto-char (point-max))
+              (setq point-before (point))
+              (agent-shell-viewport--recenter)
+              (should (= (point) point-before))
+              (should (= (window-start origin-window) unrelated-start))))
+          (set-window-buffer viewport-window buffer)
+          (select-window origin-window)
+          (should-not (eq (selected-window) viewport-window))
+          (with-current-buffer buffer
+            (goto-char (point-min))
+            (forward-line (* 2 height))
+            (setq point-before (point))
             (agent-shell-viewport--recenter)
-            (should-not recentered))
-          (save-window-excursion
-            (set-window-buffer (selected-window) buffer)
-            (set-window-point (selected-window) 1)
-            (with-current-buffer buffer
-              (goto-char 50)
-              (agent-shell-viewport--recenter))
-            (should (equal recentered 50))
-            (should (equal (window-point (selected-window)) 50))))
-      (kill-buffer buffer))))
+            (redisplay t)
+            (should (eq (selected-window) origin-window))
+            (should (= (point) point-before))
+            (should (= (window-point viewport-window) point-before))
+            (should (<= (abs (- (agent-shell-viewport-tests--window-row viewport-window)
+                                (/ height 2)))
+                        1))
+            (goto-char (point-max))
+            (setq point-before (point))
+            (agent-shell-viewport--recenter)
+            (redisplay t)
+            (should (eq (selected-window) origin-window))
+            (should (= (point) point-before))
+            (should (= (window-point viewport-window) point-before))
+            (should (= (agent-shell-viewport-tests--window-row viewport-window)
+                       (1- height)))))
+      (when (buffer-live-p buffer) (kill-buffer buffer))
+      (when (buffer-live-p other-buffer) (kill-buffer other-buffer)))))
 
 (ert-deftest agent-shell-viewport-previous-page-from-compose-jumps-n-pages-test ()
   "Test a prefix argument from compose steps back from the recorded page.
@@ -12573,7 +13075,7 @@ leading-sensitive input such as `/compact' at `point-min'."
           (agent-shell-viewport-edit-mode)
           (agent-shell-viewport--initialize)
           (let ((spacers (seq-filter (lambda (ov)
-                                       (equal (overlay-get ov 'before-string) "\n"))
+                                       (equal (overlay-get ov 'after-string) "\n"))
                                      (overlays-in (point-min) (point-min)))))
             (should (= (length spacers) 1)))
           (insert "/compact")
@@ -12595,7 +13097,7 @@ leading-sensitive input such as `/compact' at `point-min'."
           (agent-shell-viewport--initialize)
           (agent-shell-viewport--initialize)
           (let ((spacers (seq-filter (lambda (ov)
-                                       (equal (overlay-get ov 'before-string) "\n"))
+                                       (equal (overlay-get ov 'after-string) "\n"))
                                      (overlays-in (point-min) (point-min)))))
             (should (= (length spacers) 1)))
           (insert "/compact")
@@ -12603,7 +13105,7 @@ leading-sensitive input such as `/compact' at `point-min'."
           (insert "hello ")
           (should (equal (buffer-string) "hello /compact"))
           (let ((spacers (seq-filter (lambda (ov)
-                                       (equal (overlay-get ov 'before-string) "\n"))
+                                       (equal (overlay-get ov 'after-string) "\n"))
                                      (overlays-in (point-min) (point-min)))))
             (should (= (length spacers) 1))))))))
 
@@ -12627,7 +13129,7 @@ new one is stacked on top, adding an extra visible blank line per reply."
           (cl-flet ((count-spacers ()
                       (length (seq-filter
                                (lambda (ov)
-                                 (equal (overlay-get ov 'before-string) "\n"))
+                                 (equal (overlay-get ov 'after-string) "\n"))
                                (overlays-in (point-min) (point-min))))))
             (agent-shell-viewport-edit-mode)
             (agent-shell-viewport--initialize)
