@@ -2037,6 +2037,102 @@ does a request of the root's."
           (should (agent-shell-tests--permission-key "C1" "Allow" "y"))
           (should-not (agent-shell-tests--permission-key "C1" "Allow" "o")))))))
 
+(defun agent-shell-tests--raise-form (session-id request-id &rest params)
+  "Have SESSION-ID ask a question in a form with request REQUEST-ID.
+PARAMS are added to the request's `params'."
+  (agent-shell--on-request
+   :state agent-shell--state
+   :acp-request
+   `((id . ,request-id)
+     (method . "elicitation/create")
+     (params (sessionId . ,session-id) (mode . "form") (message . "Which port?")
+             (requestedSchema (type . "object")
+                              (properties (port (type . "string") (title . "Port"))))
+             ,@params))))
+
+(defun agent-shell-tests--form-status (request-id)
+  "Return the status of form REQUEST-ID in the current shell, or nil."
+  (map-elt (agent-shell-elicitation--get agent-shell--state request-id) :status))
+
+(ert-deftest agent-shell-subagent-form-outlives-the-turn-test ()
+  "A subagent's form says who asks, and stays answerable past the turn.
+
+Neither the turn ending, an interrupt, nor a failed turn settles it, as
+the subagent can keep running through all three."
+  (dolist (end '(ended interrupted failed))
+    (agent-shell-tests--with-subagent-requests (send end-turn prompt)
+      (agent-shell-tests--raise-form "child" 21)
+      (should (string-match-p "Researcher asks" (buffer-string)))
+      (pcase end
+        ('ended (agent-shell-elicitation--clear :state agent-shell--state))
+        ('interrupted (agent-shell-interrupt t))
+        ('failed (agent-shell--forget-failed-turn agent-shell--state)))
+      (funcall end-turn)
+      (funcall prompt "next")
+      (should (eq (agent-shell-tests--form-status 21) 'pending))
+      (setq agent-shell-tests--sent nil)
+      (agent-shell-elicitation--set-value agent-shell--state 21 "port" "8080")
+      (agent-shell-elicitation--respond :state agent-shell--state :id 21 :action 'accept)
+      (should (equal agent-shell-tests--sent
+                     '(((:request-id . 21)
+                        (:result . ((action . "accept") (content . ((port . "8080")))))))))
+      ;; Settled where it was raised, not drawn again in this turn.
+      (should (equal (agent-shell-tests--blocks-matching "elicitation-21")
+                     '("1-elicitation-21")))
+      (should-not (string-match-p "Submit" (buffer-string))))))
+
+(ert-deftest agent-shell-subagent-form-does-not-keep-the-shell-busy-test ()
+  "A subagent's form left open after the turn is no request of the shell's."
+  (agent-shell-tests--with-subagent-requests (send end-turn prompt)
+    (agent-shell-tests--raise-form "child" 21)
+    (funcall end-turn)
+    (agent-shell-elicitation--clear :state agent-shell--state)
+    (should-not (agent-shell--active-requests-p agent-shell--state))
+    ;; Nor one raised with no turn running.
+    (agent-shell-tests--raise-form "child" 22)
+    (should-not (agent-shell--active-requests-p agent-shell--state))))
+
+(ert-deftest agent-shell-subagent-form-goes-with-its-work-test ()
+  "A subagent's form is cancelled once the work that asked it is over."
+  (dolist (end (list (lambda (send)
+                       (agent-shell-tests--rfd-subagent-update
+                        send "child" '(state (state . "idle") (stopReason . "cancelled"))))
+                     (lambda (send)
+                       (funcall send "child" '(sessionUpdate . "tool_call_update")
+                                '(toolCallId . "C1") '(status . "failed")))))
+    (agent-shell-tests--with-subagent-requests (send end-turn prompt)
+      (agent-shell-tests--raise-form "child" 21 '(toolCallId . "C1"))
+      (agent-shell-tests--raise-form "root" 22)
+      (goto-char (point-min))
+      (funcall end send)
+      (should (equal agent-shell-tests--sent
+                     '(((:request-id . 21) (:result . ((action . "cancel")))))))
+      (should (equal (point) (point-min)))
+      (should (eq (agent-shell-tests--form-status 22) 'pending)))))
+
+(ert-deftest agent-shell-subagent-form-withdrawn-when-the-agent-is-gone-test ()
+  "A subagent's form settles unanswered once the agent process ended."
+  (agent-shell-tests--with-subagent-requests (send end-turn prompt)
+    (agent-shell-tests--raise-form "child" 21)
+    (agent-shell--disconnect-subagents agent-shell--state)
+    (should-not agent-shell-tests--sent)
+    (should (eq (agent-shell-tests--form-status 21) 'cancelled))
+    (should-not (string-match-p "Submit" (buffer-string)))))
+
+(ert-deftest agent-shell-subagent-questionnaire-answer-stays-on-its-tool-call-test ()
+  "An ask-the-user tool's answer shows on its card, in the subagent's buffer."
+  (agent-shell-tests--with-subagent-requests (send end-turn prompt)
+    (funcall send "child" '(sessionUpdate . "tool_call") '(toolCallId . "Q1")
+             '(title . "Which port?") '(kind . "other") '(status . "pending")
+             '(rawInput (questions . [((question . "Which port?"))])))
+    (agent-shell-tests--raise-form "child" 21 '(toolCallId . "Q1"))
+    ;; The card that already asks it is not in this buffer.
+    (should (string-match-p "Which port\\?" (buffer-string)))
+    (agent-shell-elicitation--respond :state agent-shell--state :id 21 :action 'decline)
+    (should-not (agent-shell-tests--blocks-matching "Q1\\|elicitation-21"))
+    (should (agent-shell-tests--blocks-matching
+             "-Q1" (agent-shell-tests--subagent-buffer "child")))))
+
 (ert-deftest agent-shell-unknown-session-content-gets-one-notice-test ()
   "Content from a session nobody announced renders in the shell after a notice.
 
