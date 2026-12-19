@@ -8,6 +8,63 @@
 
 ;;; Code:
 
+(ert-deftest agent-shell-render-view-preserves-reading-anchor-test ()
+  "Full rendering, including markdown labels, keeps the reader anchored."
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (agent-shell-ui-mode 1)
+      (agent-shell--render-view-fragment
+       :model (agent-shell-ui-make-fragment-model
+               :block-id "earlier" :label-left "Working" :label-right "*status*"
+               :body "hidden output"))
+      (agent-shell--render-view-fragment
+       :model (agent-shell-ui-make-fragment-model
+               :block-id "reading"
+               :body (mapconcat (lambda (n) (format "reading line %03d" n))
+                                (number-sequence 0 100) "\n")))
+      (goto-char (point-min))
+      (search-forward "reading line 010")
+      (beginning-of-line)
+      (set-window-start (selected-window) (point) t)
+      (forward-line 3)
+      (dolist (label '("**A longer running status**" "*Done*" "`Working`"))
+        (agent-shell--render-view-fragment
+         :model (agent-shell-ui-make-fragment-model
+                 :block-id "earlier" :label-right label :body "more output")
+         :append t)
+        (should (equal (buffer-substring-no-properties
+                        (window-start) (+ (window-start) 16))
+                       "reading line 010"))
+        (should (looking-at "reading line 013")))
+      ;; A reader who returns to the end still follows new output.
+      (goto-char (point-max))
+      (set-window-start (selected-window) (point-max) t)
+      (agent-shell--render-view-fragment
+       :model (agent-shell-ui-make-fragment-model
+               :block-id "reading" :body "\nlatest streamed output")
+       :append t)
+      (should (= (window-start)
+                 (save-excursion (search-backward "latest") (pos-bol))))
+      (should (eobp))
+      (should (string-suffix-p "latest streamed output\n\n" (buffer-string))))))
+
+(ert-deftest agent-shell-update-fragment-above-prompt-stays-in-view-test ()
+  "A block rendered above the prompt shows when the window starts on the prompt."
+  (agent-shell-tests--with-persistent-prompt-shell
+   (lambda ()
+     (save-window-excursion
+       (switch-to-buffer (current-buffer))
+       (let ((prompt-line (pos-bol)))
+         (set-window-start (selected-window) prompt-line t)
+         (agent-shell--update-fragment
+          :state agent-shell--state :block-id "late" :label-left "Late"
+          :body "late body" :above-last-prompt t :expanded t)
+         (should (= (window-start) prompt-line))
+         (should (string-match-p
+                  "late body"
+                  (buffer-substring-no-properties (window-start) (point-max)))))))))
+
 (defconst agent-shell-tests--directory
   (file-name-directory (or load-file-name buffer-file-name))
   "Directory holding this test file.")
@@ -9940,6 +9997,79 @@ compose page was opened)."
       (kill-buffer viewport-buffer)
       (kill-buffer shell-buffer))))
 
+(ert-deftest agent-shell-viewport-paging-restores-point-per-page-test ()
+  "Test paging commands return to the point last read on each page.
+
+A page not read before opens at its start.  Non-interactive paging, the
+way `agent-shell-viewport-next-item' crosses pages, ignores the memory."
+  (let ((shell-buffer (generate-new-buffer " *agent-shell shell*"))
+        (viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
+        (current 2))
+    (unwind-protect
+        (with-current-buffer viewport-buffer
+          (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                     (lambda () nil)))
+            (agent-shell-viewport-view-mode))
+          (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                     (lambda () nil))
+                    ((symbol-function 'agent-shell-viewport--shell-buffer)
+                     (lambda (&rest _) shell-buffer))
+                    ((symbol-function 'agent-shell-viewport--position)
+                     (lambda (&rest _) `((:current . ,current) (:total . 3))))
+                    ((symbol-function 'agent-shell--turn-at-index)
+                     (lambda (index)
+                       (setq current index)
+                       (list (cons :prompt (format "page %d\n" index))
+                             (cons :response (make-string 40 ?x))
+                             (cons :position 1))))
+                    ((symbol-function 'agent-shell-viewport--initialize)
+                     (lambda (&rest args)
+                       (let ((inhibit-read-only t))
+                         (erase-buffer)
+                         (insert (plist-get args :prompt)
+                                 (plist-get args :response))))))
+            (agent-shell-viewport--show-page 2)
+            (goto-char 20)
+            (call-interactively #'agent-shell-viewport-next-page)
+            (should (equal current 3))
+            (should (equal (point) (point-min)))
+            (goto-char 30)
+            (call-interactively #'agent-shell-viewport-previous-page)
+            (should (equal current 2))
+            (should (equal (point) 20))
+            (call-interactively #'agent-shell-viewport-next-page)
+            (should (equal (point) 30))
+            (agent-shell-viewport-next-page :backwards t :start-at-top t)
+            (should (equal current 2))
+            (should (equal (point) (point-min)))))
+      (kill-buffer viewport-buffer)
+      (kill-buffer shell-buffer))))
+
+(ert-deftest agent-shell-viewport-clear-forgets-page-points-test ()
+  "Test sending `clear' from the viewport forgets each page's reading point.
+
+Clearing restarts page numbering, so a remembered point would land a new
+page at an offset read on the old page with the same index."
+  (let ((viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]")))
+    (unwind-protect
+        (with-current-buffer viewport-buffer
+          (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                     (lambda () nil))
+                    ((symbol-function 'agent-shell-viewport--shell-buffer)
+                     (lambda (&rest _) viewport-buffer))
+                    ((symbol-function 'agent-shell-viewport--hold-p)
+                     (lambda (&rest _) nil))
+                    ((symbol-function 'agent-shell-viewport--initialize)
+                     (lambda (&rest _) nil))
+                    ((symbol-function 'agent-shell--insert-to-shell-buffer)
+                     (lambda (&rest _) nil)))
+            (agent-shell-viewport-edit-mode)
+            (setq agent-shell-viewport--page-points '((1 . 20) (2 . 30)))
+            (insert "clear")
+            (agent-shell-viewport-compose-send-and-wait-for-response)
+            (should-not agent-shell-viewport--page-points)))
+      (kill-buffer viewport-buffer))))
+
 (ert-deftest agent-shell-viewport-next-page-jumps-n-pages-test ()
   "Test `agent-shell-viewport-next-page' jumps N pages.
 
@@ -10720,6 +10850,71 @@ syntax."
             (agent-shell-viewport-view-mode))
           (should parse-sexp-lookup-properties))
       (kill-buffer viewport-buffer))))
+
+(ert-deftest agent-shell-viewport-code-syntax-does-not-color-prose-test ()
+  "An apostrophe in an HTML block must not color the following response."
+  (with-temp-buffer
+    (cl-letf (((symbol-function 'agent-shell-viewport--update-header) #'ignore))
+      (agent-shell-viewport-view-mode))
+    (let ((inhibit-read-only t))
+      (insert (agent-shell-markdown-convert "```html
+Apple's policy
+```
+
+Response"))
+      (goto-char (point-min))
+      (search-forward "Apple")
+      (should (eq (syntax-class (syntax-after (point))) 7))
+      (font-lock-fontify-region (point-min) (point-max))
+      (goto-char (point-max))
+      (search-backward "Response")
+      (should-not (eq (get-text-property (point) 'face) 'font-lock-string-face)))))
+
+(ert-deftest agent-shell-viewport-refresh-relays-out-tables-for-its-window-test ()
+  "A page copied from the shell re-lays out its tables for the viewport window.
+Regression: the shell lays a table out for its own window, or with
+`string-width' when it is off-screen, which is the usual case while the
+viewport replaces it.  Paging copies that layout in, and replacing the
+viewport's content fires no window-change hook, so the table kept the
+wrong width until a buffer switch triggered the realign."
+  (let* ((table (with-temp-buffer
+                  (insert "| A | B |\n|---|---|\n| 1 | 2 |\n")
+                  (agent-shell-markdown-replace-markup)
+                  (buffer-string)))
+         (viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
+         (shell-buffer (generate-new-buffer " *agent-shell shell*"))
+         (window (selected-window))
+         (previous-buffer (window-buffer window)))
+    ;; Laid out off-screen: no window width to remember.
+    (should-not (get-text-property 0 'agent-shell-markdown-table-width table))
+    (unwind-protect
+        (with-current-buffer viewport-buffer
+          (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                     (lambda () nil)))
+            (agent-shell-viewport-view-mode))
+          (set-window-buffer window viewport-buffer)
+          (cl-letf (((symbol-function 'agent-shell-viewport--shell-buffer)
+                     (lambda (&rest _) shell-buffer))
+                    ((symbol-function 'agent-shell-interaction-at-point)
+                     (lambda () `((:prompt . "Prompt\n\n")
+                                  (:response . ,table))))
+                    ((symbol-function 'agent-shell-viewport--position)
+                     (lambda (&rest _) nil))
+                    ((symbol-function 'agent-shell-viewport--update-header)
+                     (lambda () nil)))
+            (agent-shell-viewport-refresh)
+            (let ((start (text-property-any (point-min) (point-max)
+                                            'agent-shell-markdown-table-source
+                                            (get-text-property
+                                             0 'agent-shell-markdown-table-source
+                                             table))))
+              (should start)
+              (should (equal (get-text-property
+                              start 'agent-shell-markdown-table-width)
+                             (window-body-width window t))))))
+      (set-window-buffer window previous-buffer)
+      (kill-buffer viewport-buffer)
+      (kill-buffer shell-buffer))))
 
 (ert-deftest agent-shell-viewport-showing-latest-reads-history-position-alist-test ()
   "Test `agent-shell-viewport--showing-latest-p' reads history position alists."
@@ -15184,7 +15379,9 @@ Returns an alist like:
             :body " grows"
             :append t))
          (list (cons :before before)
-               (cons :after (window-start)))))
+               (cons :after (window-start))
+               (cons :text (buffer-substring-no-properties
+                            (window-start) (+ (window-start) 13))))))
      :busy t)))
 
 (ert-deftest agent-shell-update-fragment-followed-window-keeps-shifted-start-test ()
@@ -15196,25 +15393,34 @@ following and make the window jump."
     (should (> (map-elt starts :after) (map-elt starts :before)))))
 
 (ert-deftest agent-shell-update-fragment-scrolled-window-restores-start-test ()
-  "Output growing above a scrolled-back window leaves it where it was.
+  "Output growing above a scrolled-back window keeps it on the same text.
 Point can remain at end while wheel scrolling moves the live end out of
 view, so `eobp' alone must not decide."
   (let ((starts (agent-shell-tests--window-start-after-growing-above)))
-    (should (= (map-elt starts :after) (map-elt starts :before)))))
+    (should (= (map-elt starts :after)
+               (+ (map-elt starts :before) (length " grows"))))
+    (should (equal (map-elt starts :text) "tail line 000"))))
 
-(cl-defun agent-shell-tests--point-and-mark-after-update (&key point-at mark-at update)
+(cl-defun agent-shell-tests--point-and-mark-after-update (&key point-at mark-at update banner)
   "Return the text at point and mark after a fragment update.
 
 Shows a \"history\" block of numbered lines with \"typed input\" at the
 prompt, puts point and mark at the starts of the POINT-AT and MARK-AT
 strings, then calls UPDATE with no arguments in the shell buffer.
-Returns the eight characters at each, like:
+With BANNER, a \"banner\" block with that body is shown above the
+history first.  Returns the eight characters at each, like:
 
   ((:point . \"line 025\") (:mark . \"typed in\"))"
   (save-window-excursion
     (agent-shell-tests--with-persistent-prompt-shell
      (lambda ()
        (switch-to-buffer (current-buffer))
+       (when banner
+         (agent-shell--update-fragment
+          :state agent-shell--state
+          :block-id "banner"
+          :body banner
+          :expanded t))
        (agent-shell--update-fragment
         :state agent-shell--state
         :block-id "history"
@@ -15280,6 +15486,24 @@ Returns the eight characters at each, like:
                              :block-id "history"
                              :body "\nline 051"
                              :append t)))
+                 '((:point . "line 025")
+                   (:mark . "line 030")))))
+
+(ert-deftest agent-shell-update-fragment-keeps-point-and-mark-below-grown-block-test ()
+  "A block growing above point and mark leaves them on the text they were on.
+A late `available_commands_update' rewrites the bootstrapping block at
+the top of a restored shell, and a position kept as a number stayed
+behind, stranding point in an earlier turn."
+  (should (equal (agent-shell-tests--point-and-mark-after-update
+                  :banner "short"
+                  :point-at "line 025"
+                  :mark-at "line 030"
+                  :update (lambda ()
+                            (agent-shell--update-fragment
+                             :state agent-shell--state
+                             :block-id "banner"
+                             :body (make-string 500 ?x)
+                             :expanded t)))
                  '((:point . "line 025")
                    (:mark . "line 030")))))
 
