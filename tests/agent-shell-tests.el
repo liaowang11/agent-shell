@@ -2,6 +2,7 @@
 
 (require 'ert)
 (require 'agent-shell)
+(require 'agent-shell-fakes)
 (require 'subr-x)
 
 ;;; Code:
@@ -285,6 +286,52 @@
 
   ;; Test empty entries
   (should (equal (agent-shell--format-plan []) "")))
+
+(ert-deftest agent-shell--plan-content-text-test ()
+  "Test `agent-shell--plan-content-text' function."
+  ;; A string (Claude Code's ExitPlanMode rawInput.plan shape) is
+  ;; returned trimmed.
+  (should (equal (agent-shell--plan-content-text "  Do the thing  ")
+                 "Do the thing"))
+  ;; A vector of alists (native `plan' sessionUpdate entries) joins
+  ;; each entry's content by newline, ignoring status.
+  (should (equal (agent-shell--plan-content-text
+                  [((status . "pending") (content . "Step one"))
+                   ((status . "completed") (content . "Step two"))])
+                 "Step one\nStep two"))
+  ;; codex-acp uses `step' instead of `content'.
+  (should (equal (agent-shell--plan-content-text
+                  [((status . "pending") (step . "Step one"))])
+                 "Step one"))
+  ;; Empty entries yield an empty string, not an error.
+  (should (equal (agent-shell--plan-content-text []) "")))
+
+(ert-deftest agent-shell--plan-signal-new-p-test ()
+  "Test `agent-shell--plan-signal-new-p' function."
+  (let ((state (agent-shell--make-state)))
+    ;; First block to show a given text this turn is never a duplicate.
+    (should (agent-shell--plan-signal-new-p state "plan" "Do X"))
+    ;; A different block showing the same text is a duplicate.
+    (should-not (agent-shell--plan-signal-new-p state "A-plan" "Do X"))
+    ;; The same block re-recording its own text (e.g. native plan
+    ;; step-status progress with unchanged content) is not a duplicate
+    ;; of itself.
+    (should (agent-shell--plan-signal-new-p state "plan" "Do X"))
+    ;; Different text from either block is not a duplicate.
+    (should (agent-shell--plan-signal-new-p state "plan" "Do Y"))
+    ;; A blank text is never treated as a duplicate, and is not recorded
+    ;; (so it can't cause a false-positive match against another blank).
+    (should (agent-shell--plan-signal-new-p state "B-plan" ""))
+    (should (agent-shell--plan-signal-new-p state "C-plan" ""))))
+
+(ert-deftest agent-shell--plan-signal-new-p-scoped-to-turn-test ()
+  "A new turn's plan text does not collide with the previous turn's."
+  (let ((state (agent-shell--make-state)))
+    (should (agent-shell--plan-signal-new-p state "plan" "Do X"))
+    (map-put! state :request-count 1)
+    ;; Same text, next turn, different block: not a duplicate, because
+    ;; the previous turn's plan is no longer relevant.
+    (should (agent-shell--plan-signal-new-p state "A-plan" "Do X"))))
 
 (ert-deftest agent-shell--make-button-test ()
   "Test `agent-shell--make-button' brackets in terminal mode."
@@ -882,7 +929,7 @@ block -- covering the dispatch path, not just the helper in isolation."
                      ;; Pre-set so the header/end-of-prompt branches are
                      ;; skipped; the test only exercises content rendering.
                      (cons :last-entry-type "agent_message_chunk")
-                     (cons :last-agent-message-id nil)
+                     (cons :last-agent-message-ids nil)
                      (cons :last-activity-time nil)))
         (rendered nil))
     (cl-letf (((symbol-function 'agent-shell--active-requests-p)
@@ -915,6 +962,140 @@ block -- covering the dispatch path, not just the helper in isolation."
                                       (mimeType . "image/png")
                                       (uri . "file:///tmp/x.png"))))))
       (should (equal rendered "\n\n![image](file:///tmp/x.png)\n\n")))))
+
+(ert-deftest agent-shell--on-notification-vcs-state-changed-test ()
+  "A forwarded `vcs_state_changed' SDK message emits `vcs-state-changed'.
+
+It renders nothing, not even the unhandled-notification fragment shown
+while traffic logging is on."
+  (let ((acp-logging-enabled t)
+        (state (list (cons :last-activity-time nil)))
+        (events nil)
+        (rendered nil))
+    (cl-letf (((symbol-function 'agent-shell--active-requests-p)
+               (lambda (_state) t))
+              ((symbol-function 'agent-shell--emit-event)
+               (lambda (&rest args) (push args events)))
+              ((symbol-function 'shell-maker-busy) #'ignore)
+              ((symbol-function 'agent-shell--activity-group-note-entry-type) #'ignore)
+              ((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest _) (setq rendered t))))
+      (agent-shell--on-notification
+       :state state
+       :acp-notification '((jsonrpc . "2.0")
+                           (method . "_claude/sdkMessage")
+                           (params
+                            (sessionId . "s1")
+                            (message (type . "system")
+                                     (subtype . "vcs_state_changed")
+                                     (kind . "commit")
+                                     (branch . "main")
+                                     (cwd . "/tmp/repo")
+                                     (uuid . "u1")
+                                     (session_id . "s1")))))
+      (should (equal events
+                     '((:event vcs-state-changed
+                        :data ((:kind . "commit")
+                               (:branch . "main")
+                               (:cwd . "/tmp/repo"))))))
+      (should-not rendered)
+      ;; Another raw SDK message is not a git change: no event, and it
+      ;; still reaches the unhandled fragment as before.
+      (setq events nil)
+      (agent-shell--on-notification
+       :state state
+       :acp-notification '((jsonrpc . "2.0")
+                           (method . "_claude/sdkMessage")
+                           (params
+                            (sessionId . "s1")
+                            (message (type . "system")
+                                     (subtype . "status")))))
+      (should-not events)
+      (should rendered))))
+
+(defun agent-shell-tests--state-notifications (state notifications)
+  "Dispatch NOTIFICATIONS with STATE and return the events they emit.
+Fail if any of them renders."
+  (let (events)
+    (cl-letf (((symbol-function 'agent-shell--emit-event)
+               (lambda (&rest args) (push args events)))
+              ((symbol-function 'shell-maker-busy) #'ignore)
+              ((symbol-function 'agent-shell--activity-group-note-entry-type) #'ignore)
+              ((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest _) (ert-fail "State update rendered"))))
+      (let ((acp-logging-enabled t))
+        (dolist (notification notifications)
+          (agent-shell--on-notification :state state
+                                        :acp-notification notification))))
+    (nreverse events)))
+
+(defun agent-shell-tests--claude-session-state (state &optional session-id)
+  "Return the `session_state_changed' SDK message for STATE.
+SESSION-ID defaults to \"s1\"."
+  `((jsonrpc . "2.0")
+    (method . "_claude/sdkMessage")
+    (params
+     (sessionId . ,(or session-id "s1"))
+     (message (type . "system")
+              (subtype . "session_state_changed")
+              (state . ,state)))))
+
+(defun agent-shell-tests--state-update (state &optional stop-reason session-id)
+  "Return a v2-shaped `state_update' for STATE with STOP-REASON.
+SESSION-ID defaults to \"s1\"."
+  `((jsonrpc . "2.0")
+    (method . "session/update")
+    (params
+     (sessionId . ,(or session-id "s1"))
+     (update (sessionUpdate . "state_update")
+             (state . ,state)
+             ,@(when stop-reason `((stopReason . ,stop-reason)))))))
+
+(ert-deftest agent-shell--on-notification-claude-session-state-test ()
+  "Claude's `session_state_changed' emits `state-changed' on each change."
+  (let ((state (list (cons :last-activity-time nil)
+                     (cons :session (list (cons :id "s1")))
+                     (cons :active-requests nil))))
+    (should (equal (agent-shell-tests--state-notifications
+                    state
+                    (list (agent-shell-tests--claude-session-state "running")
+                          ;; A repeat is no change.
+                          (agent-shell-tests--claude-session-state "running")
+                          (agent-shell-tests--claude-session-state "requires_action")
+                          (agent-shell-tests--claude-session-state "idle")))
+                   '((:event state-changed
+                      :data ((:id) (:state . "running") (:stop-reason)))
+                     (:event state-changed
+                      :data ((:id) (:state . "requires_action") (:stop-reason)))
+                     (:event state-changed
+                      :data ((:id) (:state . "idle") (:stop-reason))))))
+    (should (equal (map-elt state :agent-state) "idle"))))
+
+(ert-deftest agent-shell--on-notification-state-update-test ()
+  "ACP v2's `state_update' emits `state-changed' with its stop reason."
+  (let ((state (list (cons :last-activity-time nil)
+                     (cons :session (list (cons :id "s1")))
+                     (cons :active-requests nil))))
+    (should (equal (agent-shell-tests--state-notifications
+                    state
+                    (list (agent-shell-tests--state-update "running")
+                          (agent-shell-tests--state-update "idle" "end_turn")))
+                   '((:event state-changed
+                      :data ((:id) (:state . "running") (:stop-reason)))
+                     (:event state-changed
+                      :data ((:id) (:state . "idle") (:stop-reason . "end_turn"))))))))
+
+(ert-deftest agent-shell--on-notification-state-ignores-other-sessions-test ()
+  "Only the root session's state is the shell's, and only known states count."
+  (let ((state (list (cons :last-activity-time nil)
+                     (cons :session (list (cons :id "s1")))
+                     (cons :active-requests nil))))
+    (should-not (agent-shell-tests--state-notifications
+                 state
+                 (list (agent-shell-tests--state-update "running" nil "child")
+                       (agent-shell-tests--claude-session-state "running" "child")
+                       (agent-shell-tests--state-update "_custom"))))
+    (should-not (map-elt state :agent-state))))
 
 (ert-deftest agent-shell--stream-render-coalesces-chunks-test ()
   "Render consecutive chunks once, without postponing the batch timer."
@@ -977,7 +1158,11 @@ block -- covering the dispatch path, not just the helper in isolation."
         (should (equal (substring-no-properties (plist-get (car rendered) :body)) "bc"))
         (should (plist-get (car rendered) :append))
         (should-not (plist-get (car rendered) :create-new))
-        (should-not (plist-get (car rendered) :label-left))
+        ;; The batch re-sends the thought's fragment arguments (labels,
+        ;; group) with the flushed body; see
+        ;; `agent-shell--on-notification-thought-chunks-batch-test'.
+        (should (equal (plist-get (car rendered) :label-left)
+                       (plist-get (cadr rendered) :label-left)))
         (should (= group-updates 2))))))
 
 (ert-deftest agent-shell--stream-render-flushes-on-fragment-change-test ()
@@ -1015,6 +1200,8 @@ block -- covering the dispatch path, not just the helper in isolation."
     (let ((agent-shell--stream-render-interval 0.01)
           (state (agent-shell--make-state :buffer (current-buffer)))
           (rendered nil))
+      ;; The timer renders only into a buffer still holding its state.
+      (setq-local agent-shell--state state)
       (cl-letf (((symbol-function 'agent-shell--update-fragment)
                  (lambda (&rest args) (push (plist-get args :body) rendered))))
         (agent-shell--update-streamed-fragment :state state :block-id "a" :body "tail")
@@ -1033,6 +1220,7 @@ block -- covering the dispatch path, not just the helper in isolation."
           (state (agent-shell--make-state :buffer (current-buffer)))
           (rendered nil)
           (unsafe t))
+      (setq-local agent-shell--state state)
       (cl-letf (((symbol-function 'agent-shell--update-fragment)
                  (lambda (&rest args) (push (plist-get args :body) rendered)))
                 ((symbol-function 'agent-shell--text-change-unsafe-p)
@@ -1051,6 +1239,21 @@ block -- covering the dispatch path, not just the helper in isolation."
             (accept-process-output nil 0.005)))
         (should (equal rendered '("tail")))
         (should-not (map-elt state :stream-render-timer))))))
+
+(ert-deftest agent-shell--stream-render-timer-skips-replaced-state-test ()
+  "A batch left by a state the buffer no longer holds is dropped, not rendered."
+  (with-temp-buffer
+    (let ((agent-shell--stream-render-interval 0.01)
+          (state (agent-shell--make-state :buffer (current-buffer)))
+          (rendered nil))
+      (setq-local agent-shell--state (agent-shell--make-state :buffer (current-buffer)))
+      (cl-letf (((symbol-function 'agent-shell--update-fragment)
+                 (lambda (&rest args) (push (plist-get args :body) rendered))))
+        (agent-shell--update-streamed-fragment :state state :block-id "a" :body "stale")
+        (with-timeout (2 (ert-fail "Timer never ran"))
+          (while (map-elt state :stream-render-timer)
+            (accept-process-output nil 0.005)))
+        (should-not rendered)))))
 
 (ert-deftest agent-shell--stream-render-flush-without-pending-is-noop-test ()
   "Flushing with nothing pending renders nothing."
@@ -1075,6 +1278,20 @@ block -- covering the dispatch path, not just the helper in isolation."
         (should (equal (nreverse rendered) '("one" "two")))
         (should-not (map-elt state :stream-render-timer))
         (should-not (map-elt state :stream-render-pending))))))
+
+(ert-deftest agent-shell--stream-render-adds-state-keys-test ()
+  "A state built before the batch keys existed gains them on first use."
+  (with-temp-buffer
+    (let ((agent-shell--stream-render-interval 30)
+          (state (list (cons :buffer (current-buffer))))
+          (rendered nil))
+      (cl-letf (((symbol-function 'agent-shell--update-fragment)
+                 (lambda (&rest args) (push (plist-get args :body) rendered))))
+        (agent-shell--update-streamed-fragment :state state :block-id "a" :body "late")
+        (should (map-elt state :stream-render-pending))
+        (should (timerp (map-elt state :stream-render-timer)))
+        (agent-shell--flush-stream-render state)
+        (should (equal rendered '("late")))))))
 
 (ert-deftest agent-shell--stream-render-restore-preserves-turn-order-test ()
   "Restored answers must precede the next user prompt."
@@ -1227,6 +1444,83 @@ render under the queued prompt's namespace, after its text."
         (should (equal rendered '(1)))
         (should-not (map-elt state :stream-render-pending))
         (should-not (map-elt state :stream-render-timer))))))
+(ert-deftest agent-shell--render-pending-restore-opens-promptless-turn-test ()
+  "A replayed turn that starts on agent activity still opens a page.
+A compacted session replays from its compaction, and the agent's
+continuation after it has no user prompt.  Without one the turn has no
+end-of-prompt marker, so the viewport cannot page to it."
+  (with-temp-buffer
+    (comint-mode)
+    (let ((agent-shell--stream-render-interval 30)
+          (agent-shell-persistent-prompt-enabled nil)
+          (state (agent-shell--make-state
+                  :buffer (current-buffer)
+                  :agent-config '((:shell-prompt . "Agent> "))))
+          (rendered nil))
+      (map-put! state :pending-restore (agent-shell--make-pending-restore))
+      (dolist (notification
+               (list (agent-shell-tests--make-compaction-update
+                      "compaction_update" '((compactionId . "c1") (status . "completed")))
+                     (agent-shell-tests--make-session-update "agent_message_chunk" "continued")
+                     (agent-shell-tests--make-session-update "user_message_chunk" "second prompt")
+                     (agent-shell-tests--make-session-update "agent_message_chunk" "second answer")))
+        (agent-shell--append-restore-notification state notification))
+      (cl-letf (((symbol-function 'agent-shell--create-bootstrapping-placeholders) #'ignore)
+                ((symbol-function 'agent-shell--append-transcript) #'ignore)
+                ((symbol-function 'agent-shell--emit-event) #'ignore)
+                ((symbol-function 'agent-shell--render-deferred-markup) #'ignore)
+                ((symbol-function 'agent-shell--reset-undo-history) #'ignore)
+                ((symbol-function 'agent-shell--render-tool-call-fragment) #'ignore)
+                ((symbol-function 'shell-maker-insert-end-of-prompt-marker) #'ignore)
+                ((symbol-function 'agent-shell--effective-restore-verbosity) (lambda (_) 'first-last))
+                ((symbol-function 'agent-shell-viewport--buffer) (lambda (&rest _) nil))
+                ((symbol-function 'derived-mode-p) (lambda (&rest _) t))
+                ((symbol-function 'agent-shell-ui-update-text)
+                 (lambda (&rest args) (push (plist-get args :text) rendered)))
+                ((symbol-function 'agent-shell-ui-update-fragment)
+                 (lambda (model &rest _) (push (map-elt model :body) rendered) nil)))
+        (agent-shell--render-pending-restore state)
+        (should (equal (nreverse rendered)
+                       '("Agent> " "continued"
+                         "Agent> second prompt" "second answer")))))))
+
+(ert-deftest agent-shell--restored-compaction-before-a-prompt-opens-its-own-turn-test ()
+  "A replayed compaction the user's next prompt follows gets a page of its own.
+
+After a `/compact' the replay goes on with the user's next prompt, not
+with agent activity.  The compaction still has to open its turn on an
+empty prompt; otherwise its card renders above the first prompt, in no
+page the viewport can show.  It stays in the first turn's group, so
+`first-last' keeps the first real prompt too."
+  (dolist (verbosity '(full first-last))
+    (agent-shell-fakes-with-restored-shell
+        (:verbosity verbosity
+         :updates
+         '(("s1" . ((sessionUpdate . "compaction_update") (compactionId . "c1")
+                    (status . "completed")
+                    (summary . [((type . "text") (text . "SUMMARYTEXT"))])))
+           ("s1" . ((sessionUpdate . "user_message_chunk")
+                    (content (type . "text") (text . "PROMPTONE"))))
+           ("s1" . ((sessionUpdate . "agent_message_chunk")
+                    (content (type . "text") (text . "ANSWERONE"))))
+           ("s1" . ((sessionUpdate . "user_message_chunk")
+                    (content (type . "text") (text . "PROMPTTWO"))))
+           ("s1" . ((sessionUpdate . "agent_message_chunk")
+                    (content (type . "text") (text . "ANSWERTWO"))))))
+      (let ((card (save-excursion
+                    (goto-char (point-min))
+                    (search-forward "Compact conversation" nil t)))
+            (prompt (save-excursion
+                      (goto-char (point-min))
+                      (search-forward "PROMPTONE" nil t)))
+            (spans (agent-shell--turn-spans)))
+        (should (string-match-p "ANSWERTWO" (buffer-string)))
+        (should (< card prompt))
+        (should (equal (length spans) 3))
+        (should (seq-find (lambda (span)
+                            (let ((bounds (map-elt span :bounds)))
+                              (< (nth 0 (car bounds)) card (nth 4 (car (last bounds))))))
+                          spans))))))
 
 (ert-deftest agent-shell--on-notification-session-info-update-test ()
   "Test `session_info_update' updates the session title.
@@ -1311,7 +1605,7 @@ prompt -- unlabeled, not as an error fragment."
                      ;; No request in flight => the update is out of turn.
                      (cons :active-requests nil)
                      (cons :last-activity-time nil)
-                     (cons :last-agent-message-id nil)))
+                     (cons :last-agent-message-ids nil)))
         (captured nil)
         (above-flag nil))
     (cl-letf (((symbol-function 'agent-shell--emit-event) #'ignore)
@@ -1347,7 +1641,7 @@ ordinary streaming output stays in the normal flow."
                      (cons :last-entry-type "agent_message_chunk")
                      (cons :active-requests '(((:method . "session/prompt"))))
                      (cons :last-activity-time nil)
-                     (cons :last-agent-message-id nil)))
+                     (cons :last-agent-message-ids nil)))
         (captured nil)
         (above-flag 'unset))
     (cl-letf (((symbol-function 'agent-shell--emit-event) #'ignore)
@@ -1369,11 +1663,12 @@ ordinary streaming output stays in the normal flow."
       (should-not above-flag))))
 
 (ert-deftest agent-shell--on-notification-out-of-turn-thought-is-separate-test ()
-  "An out-of-turn thought renders above the prompt in a separate namespace."
+  "An out-of-turn thought renders above the prompt in its activity namespace."
   (let ((agent-shell--stream-render-interval nil)
         (state (list (cons :chunked-group-count 0)
                      (cons :activity-group-count 0)
                      (cons :activity-thoughts nil)
+                     (cons :expanded-activity-group nil)
                      (cons :last-entry-type "agent_thought_chunk")
                      (cons :active-requests nil)
                      (cons :last-activity-time nil)))
@@ -1397,7 +1692,8 @@ ordinary streaming output stays in the normal flow."
                              (content (type . "text") (text . "still working"))))))
       (should (equal (plist-get captured :body) "still working"))
       (should above-flag)
-      (should (equal (plist-get captured :namespace-id) "out-of-turn")))))
+      (should-not (plist-get captured :namespace-id))
+      (should (equal (plist-get captured :group-id) "activity-1")))))
 
 (ert-deftest agent-shell--on-notification-out-of-turn-user-message-reports-anomaly-test ()
   "An out-of-turn user message reports an anomaly without inserting a prompt."
@@ -1433,14 +1729,13 @@ The subagent burst arriving after `end_turn' has no request in flight and the
 normal heartbeat already stopped, so activity would otherwise appear with no
 notice.  Re-raise the heartbeat and arm a timer to clear it once the burst
 goes quiet."
-  (let ((agent-shell--stream-render-interval nil)
-        (heartbeat (agent-shell-heartbeat-make :on-heartbeat (lambda (_value _status))))
+  (let ((heartbeat (agent-shell-heartbeat-make :on-heartbeat (lambda (_value _status))))
         (state nil))
     (setq state (list (cons :chunked-group-count 0)
                       (cons :last-entry-type nil)
                       (cons :active-requests nil)
                       (cons :last-activity-time nil)
-                      (cons :last-agent-message-id nil)
+                      (cons :last-agent-message-ids nil)
                       (cons :heartbeat heartbeat)
                       (cons :out-of-turn-timer nil)))
     (cl-letf (((symbol-function 'agent-shell--emit-event) #'ignore)
@@ -1466,14 +1761,13 @@ goes quiet."
 
 While a request is in flight the normal heartbeat already runs, so the
 out-of-turn re-raise must not apply."
-  (let ((agent-shell--stream-render-interval nil)
-        (heartbeat (agent-shell-heartbeat-make :on-heartbeat (lambda (_value _status))))
+  (let ((heartbeat (agent-shell-heartbeat-make :on-heartbeat (lambda (_value _status))))
         (state nil))
     (setq state (list (cons :chunked-group-count 0)
                       (cons :last-entry-type "agent_message_chunk")
                       (cons :active-requests '(((:method . "session/prompt"))))
                       (cons :last-activity-time nil)
-                      (cons :last-agent-message-id nil)
+                      (cons :last-agent-message-ids nil)
                       (cons :heartbeat heartbeat)
                       (cons :out-of-turn-timer nil)))
     (cl-letf (((symbol-function 'agent-shell--emit-event) #'ignore)
@@ -1833,6 +2127,102 @@ header should stay one-line while the body shows the full multi-line command."
       (should (string-match-p
                (regexp-quote "### Tool Call [failed]")
                (car transcript-entries))))))
+
+(ert-deftest agent-shell--on-notification-tool-call-non-execution-kind-test ()
+  "A tool call that never ran shows why instead of a plain failure.
+claude-agent-acp reports such calls as \"failed\" with
+`_meta.claudeCode.nonExecutionKind'.  The stored status stays \"failed\",
+which is what removes a stale permission dialog."
+  (let ((agent-shell-status-kind-label-function
+         #'agent-shell--plain-colored-status-kind-label)
+        (transcript-entries nil))
+    (cl-letf (((symbol-function 'agent-shell--active-requests-p)
+               (lambda (_state) t))
+              ((symbol-function 'agent-shell--append-transcript)
+               (lambda (&rest args)
+                 (push (plist-get args :text) transcript-entries)))
+              ((symbol-function 'agent-shell--cancel-idle-timer)
+               #'ignore)
+              ((symbol-function 'agent-shell--emit-event)
+               #'ignore)
+              ((symbol-function 'agent-shell--delete-fragment)
+               #'ignore)
+              ((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest _args) nil)))
+      (pcase-dolist (`(,kind ,expected-status ,expected-label)
+                     '(("interrupted" "interrupted" "interrupted")
+                       ("cancelled" "interrupted" "interrupted")
+                       ("user-rejected" "rejected" "rejected")
+                       ("permission-rule" "rejected" "rejected")
+                       ("automode-blocked" "rejected" "rejected")
+                       (nil "failed" "error")))
+        (let ((state (list (cons :buffer (current-buffer))
+                           (cons :tool-calls nil)
+                           (cons :activity-group-count 0)
+                           (cons :expanded-activity-group nil)
+                           (cons :last-entry-type "agent_message_chunk")
+                           (cons :last-activity-time nil))))
+          (setq transcript-entries nil)
+          (agent-shell--on-notification
+           :state state
+           :acp-notification
+           '((method . "session/update")
+             (params
+              (update
+               (sessionUpdate . "tool_call")
+               (toolCallId . "tc1")
+               (title . "Bash")
+               (status . "pending")
+               (kind . "execute")))))
+          (agent-shell--on-notification
+           :state state
+           :acp-notification
+           `((method . "session/update")
+             (params
+              (update
+               (sessionUpdate . "tool_call_update")
+               (toolCallId . "tc1")
+               (status . "failed")
+               ,@(when kind
+                   `((_meta (claudeCode (toolName . "Bash")
+                                        (nonExecutionKind . ,kind)))))))))
+          (should (equal (map-nested-elt state '(:tool-calls "tc1" :status))
+                         "failed"))
+          (should (equal (agent-shell--tool-call-display-status
+                          (map-nested-elt state '(:tool-calls "tc1")))
+                         expected-status))
+          (should (string-match-p
+                   (regexp-quote expected-label)
+                   (map-elt (agent-shell-make-tool-call-label state "tc1") :status)))
+          (should (equal (agent-shell--group-tool-statuses
+                          state (map-nested-elt state '(:tool-calls "tc1" :group-id)))
+                         (list expected-status)))
+          (should (string-match-p
+                   (regexp-quote (format "### Tool Call [%s]" expected-status))
+                   (car transcript-entries))))))))
+
+(ert-deftest agent-shell--activity-group-header-label-non-execution-test ()
+  "A group header surfaces an interrupted or rejected member by its own glyph."
+  (should (equal (substring-no-properties
+                  (agent-shell--activity-group-header-label
+                   '("completed" "interrupted")))
+                 (format "%s Activity 1/2"
+                         (map-elt (agent-shell--status-config "interrupted") :icon))))
+  (should (equal (substring-no-properties
+                  (agent-shell--activity-group-header-label
+                   '("completed" "rejected" "interrupted")))
+                 (format "%s Activity 1/3"
+                         (map-elt (agent-shell--status-config "rejected") :icon))))
+  ;; A real failure still outranks both.
+  (should (equal (substring-no-properties
+                  (agent-shell--activity-group-header-label
+                   '("failed" "rejected")))
+                 "✗ Activity 0/2"))
+  (dolist (status '("interrupted" "rejected"))
+    (should-not (equal (map-elt (agent-shell--status-config status) :label)
+                       "unknown"))
+    (should-not (equal (map-elt (agent-shell--status-config status) :face)
+                       'agent-shell-error))))
 
 (ert-deftest agent-shell--on-notification-tool-call-rawinput-command-still-renders-test ()
   "Execute calls with `rawInput.command' should keep rendering as before."
@@ -4954,6 +5344,330 @@ code block content
   (should (equal (agent-shell--indent-markdown-headers "### Tool Call [completed]: grep")
                  "##### Tool Call [completed]: grep")))
 
+(ert-deftest agent-shell--set-transcript-title-in-text-test ()
+  "Test `agent-shell--set-transcript-title-in-text'."
+  (let ((header (concat "# Agent Shell Transcript\n"
+                        "\n"
+                        "**Agent:** Claude\n"
+                        "**Started:** 2026-08-04 10:43:15\n"
+                        "**Working Directory:** /tmp/project/\n"
+                        "**Session ID:** abc-123\n"
+                        "\n"
+                        "---\n"
+                        "\n"
+                        "## User (2026-08-04 10:43:15)\n"
+                        "\n"
+                        "Hello\n")))
+    ;; A missing title is inserted as the last header field, above the
+    ;; blank line and separator.
+    (should (equal (agent-shell--set-transcript-title-in-text
+                    header "Understand session list display")
+                   (concat "# Agent Shell Transcript\n"
+                           "\n"
+                           "**Agent:** Claude\n"
+                           "**Started:** 2026-08-04 10:43:15\n"
+                           "**Working Directory:** /tmp/project/\n"
+                           "**Session ID:** abc-123\n"
+                           "**Title:** Understand session list display\n"
+                           "\n"
+                           "---\n"
+                           "\n"
+                           "## User (2026-08-04 10:43:15)\n"
+                           "\n"
+                           "Hello\n")))
+    ;; An existing title is replaced, since agents rename a session after
+    ;; the first turn and users rename it later.
+    (should (equal (agent-shell--set-transcript-title-in-text
+                    (agent-shell--set-transcript-title-in-text header "Seeded")
+                    "Generated summary")
+                   (agent-shell--set-transcript-title-in-text
+                    header "Generated summary")))
+    ;; Only the first line of a title is used: a title seeded from a
+    ;; prompt can span lines, and a header field cannot.
+    (should (equal (agent-shell--set-transcript-title-in-text
+                    header "  First line  \nsecond line")
+                   (agent-shell--set-transcript-title-in-text
+                    header "First line")))
+    ;; A blank title leaves the text alone.
+    (should (equal (agent-shell--set-transcript-title-in-text header "")
+                   header))
+    (should (equal (agent-shell--set-transcript-title-in-text header "  \n ")
+                   header))
+    (should (equal (agent-shell--set-transcript-title-in-text header nil)
+                   header)))
+  ;; The body quotes transcript headers verbatim -- agents echo file
+  ;; contents and past transcripts.  Those lines must never be rewritten,
+  ;; and must never be mistaken for the header's own field.
+  (let ((quoting-body (concat "# Agent Shell Transcript\n"
+                              "\n"
+                              "**Agent:** Claude\n"
+                              "**Started:** 2026-08-04 10:43:15\n"
+                              "\n"
+                              "---\n"
+                              "\n"
+                              "## User (2026-08-04 10:43:15)\n"
+                              "\n"
+                              "Here is the file:\n"
+                              "\n"
+                              "**Title:** quoted from somewhere else\n"
+                              "\n"
+                              "## Agent (2026-08-04 10:44:00)\n"
+                              "\n"
+                              "**Title:** another quote\n")))
+    ;; Inserting puts the field in the header and leaves both quotes as is.
+    (should (equal (agent-shell--set-transcript-title-in-text
+                    quoting-body "Real title")
+                   (concat "# Agent Shell Transcript\n"
+                           "\n"
+                           "**Agent:** Claude\n"
+                           "**Started:** 2026-08-04 10:43:15\n"
+                           "**Title:** Real title\n"
+                           "\n"
+                           "---\n"
+                           "\n"
+                           "## User (2026-08-04 10:43:15)\n"
+                           "\n"
+                           "Here is the file:\n"
+                           "\n"
+                           "**Title:** quoted from somewhere else\n"
+                           "\n"
+                           "## Agent (2026-08-04 10:44:00)\n"
+                           "\n"
+                           "**Title:** another quote\n")))
+    ;; Replacing rewrites the header field only.
+    (should (equal (agent-shell--set-transcript-title-in-text
+                    (agent-shell--set-transcript-title-in-text
+                     quoting-body "Real title")
+                    "Renamed")
+                   (agent-shell--set-transcript-title-in-text
+                    quoting-body "Renamed"))))
+  ;; Without a separator the header ends at the first speaker heading, so
+  ;; the field still lands above the conversation.
+  (should (equal (agent-shell--set-transcript-title-in-text
+                  (concat "# Agent Shell Transcript\n"
+                          "\n"
+                          "**Agent:** Claude\n"
+                          "\n"
+                          "## User (2026-08-04 10:43:15)\n"
+                          "\n"
+                          "**Title:** quoted\n")
+                  "Real title")
+                 (concat "# Agent Shell Transcript\n"
+                         "\n"
+                         "**Agent:** Claude\n"
+                         "**Title:** Real title\n"
+                         "\n"
+                         "## User (2026-08-04 10:43:15)\n"
+                         "\n"
+                         "**Title:** quoted\n")))
+  ;; A transcript that is nothing but a conversation still gets a field,
+  ;; on its own line, without gluing onto the first heading.
+  (should (equal (agent-shell--set-transcript-title-in-text
+                  "## User (2026-08-04 10:43:15)\n\nHello\n"
+                  "Real title")
+                 (concat "**Title:** Real title\n"
+                         "## User (2026-08-04 10:43:15)\n"
+                         "\n"
+                         "Hello\n"))))
+
+(ert-deftest agent-shell--set-transcript-title-in-frontmatter-test ()
+  "Test the title is a `title' key in a transcript headed by frontmatter.
+
+The frontmatter opens with the same `---' line a Markdown header closes
+with, so the title must go inside it rather than above that line, and
+lines in the body shaped like a key are left alone."
+  (let ((header (concat "---\n"
+                        "agent: \"Claude\"\n"
+                        "session_id: \"abc-123\"\n"
+                        "---\n"
+                        "\n"
+                        "# Agent Shell Transcript\n"
+                        "\n"
+                        "## User (2026-08-04 10:43:15)\n"
+                        "\n"
+                        "title: \"quoted\"\n"
+                        "---\n")))
+    ;; A missing title is inserted as the last key, quoted like the rest.
+    (should (equal (agent-shell--set-transcript-title-in-text
+                    header "Fix \"the\" reader\nsecond line")
+                   (concat "---\n"
+                           "agent: \"Claude\"\n"
+                           "session_id: \"abc-123\"\n"
+                           "title: \"Fix \\\"the\\\" reader\"\n"
+                           "---\n"
+                           "\n"
+                           "# Agent Shell Transcript\n"
+                           "\n"
+                           "## User (2026-08-04 10:43:15)\n"
+                           "\n"
+                           "title: \"quoted\"\n"
+                           "---\n")))
+    ;; An existing title is replaced in place.
+    (should (equal (agent-shell--set-transcript-title-in-text
+                    (agent-shell--set-transcript-title-in-text header "Seeded")
+                    "Generated summary")
+                   (agent-shell--set-transcript-title-in-text
+                    header "Generated summary")))
+    (should (equal (agent-shell--set-transcript-title-in-text header "  ")
+                   header))))
+
+(ert-deftest agent-shell--ensure-transcript-file-writes-title-test ()
+  "Test a new transcript's frontmatter carries the session's title.
+
+The title is seeded from the first prompt before the file exists."
+  (let* ((root (make-temp-file "agent-shell-transcript" t))
+         (file (expand-file-name ".agent-shell/transcripts/t.md" root)))
+    (unwind-protect
+        (with-temp-buffer
+          (setq major-mode 'agent-shell-mode)
+          (setq default-directory (file-name-as-directory root))
+          (setq-local agent-shell--state
+                      (list (cons :session (list (cons :id "abc-123")
+                                                 (cons :title "Seeded\nmore")))))
+          (setq-local agent-shell--transcript-file file)
+          (agent-shell--ensure-transcript-file)
+          (with-temp-buffer
+            (insert-file-contents file)
+            (should (string-match-p "\\`---\n\\(?:.*\n\\)*title: \"Seeded\"\n---\n"
+                                    (buffer-string)))))
+      (delete-directory root t))))
+
+(ert-deftest agent-shell--update-transcript-title-test ()
+  "Test `agent-shell--update-transcript-title'."
+  (let ((file (make-temp-file "agent-shell-transcript"))
+        (agent-shell--transcript-file nil))
+    (unwind-protect
+        (progn
+          (write-region (concat "# Agent Shell Transcript\n"
+                                "\n"
+                                "**Agent:** Claude\n"
+                                "\n"
+                                "---\n"
+                                "\n"
+                                "## User (2026-08-04 10:43:15)\n"
+                                "\n"
+                                "**Title:** quoted\n")
+                        nil file nil 'no-message)
+          (setq agent-shell--transcript-file file)
+          (agent-shell--update-transcript-title "Real title")
+          (with-temp-buffer
+            (insert-file-contents file)
+            (should (equal (buffer-string)
+                           (concat "# Agent Shell Transcript\n"
+                                   "\n"
+                                   "**Agent:** Claude\n"
+                                   "**Title:** Real title\n"
+                                   "\n"
+                                   "---\n"
+                                   "\n"
+                                   "## User (2026-08-04 10:43:15)\n"
+                                   "\n"
+                                   "**Title:** quoted\n"))))
+          ;; A later rename replaces the field.
+          (agent-shell--update-transcript-title "Renamed")
+          (with-temp-buffer
+            (insert-file-contents file)
+            (should (string-match-p "^\\*\\*Title:\\*\\* Renamed$" (buffer-string)))
+            (should-not (string-match-p "Real title" (buffer-string)))))
+      (delete-file file)))
+  ;; The first title is seeded before the first prompt creates the file,
+  ;; so a missing file is not an error and writes nothing.
+  (let* ((missing (expand-file-name "agent-shell-no-such-transcript.md"
+                                    temporary-file-directory))
+         (agent-shell--transcript-file missing))
+    (when (file-exists-p missing)
+      (delete-file missing))
+    (agent-shell--update-transcript-title "Real title")
+    (should-not (file-exists-p missing)))
+  ;; Transcripts can be disabled altogether.
+  (let ((agent-shell--transcript-file nil))
+    (should-not (agent-shell--update-transcript-title "Real title"))))
+
+(ert-deftest agent-shell--update-transcript-title-keeps-bytes-test ()
+  "Writing a title preserves a transcript's bytes.
+
+Tool output puts null bytes into transcripts, and Emacs reads a file
+containing one with `no-conversion', leaving raw bytes in the buffer.
+Writing such a buffer back without saying which coding system to use
+asks the user to pick one, which fails outright in batch and would
+re-encode the file in a session.  Both the existing bytes and a
+non-ASCII title have to survive the round trip."
+  (let* ((file (make-temp-file "agent-shell-transcript"))
+         (agent-shell--transcript-file file)
+         (body (concat "盒子 ──\n"
+                       "before" (string 0) "after\n"))
+         (literal-bytes
+          (lambda ()
+            (with-temp-buffer
+              (set-buffer-multibyte nil)
+              (insert-file-contents-literally file)
+              (buffer-string)))))
+    (unwind-protect
+        (let (original)
+          (let ((coding-system-for-write 'utf-8-unix))
+            (with-temp-buffer
+              (insert "# Agent Shell Transcript\n"
+                      "\n"
+                      "**Agent:** Claude\n"
+                      "\n"
+                      "---\n"
+                      "\n"
+                      "## User (2026-08-04 10:43:15)\n"
+                      "\n"
+                      body)
+              (write-region nil nil file nil 'no-message)))
+          (setq original (funcall literal-bytes))
+          (agent-shell--update-transcript-title "中文标题 with ASCII")
+          (let ((after (funcall literal-bytes)))
+            ;; The title was written, encoded as the transcript's own utf-8.
+            (should (string-match-p
+                     (regexp-quote
+                      (encode-coding-string "**Title:** 中文标题 with ASCII"
+                                            'utf-8))
+                     after))
+            ;; Every original byte after the header is still there, null
+            ;; byte included.
+            (should (string-match-p
+                     (regexp-quote (encode-coding-string body 'utf-8))
+                     after))
+            (should (> (length after) (length original)))))
+      (delete-file file))))
+
+(ert-deftest agent-shell--set-session-title-writes-transcript-test ()
+  "`agent-shell--set-session-title' keeps the transcript header current."
+  (let ((file (make-temp-file "agent-shell-transcript"))
+        (agent-shell--transcript-file nil)
+        (agent-shell--state (list (cons :session (list (cons :title nil)))
+                                  (cons :buffer (current-buffer)))))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell--emit-event) #'ignore)
+                  ((symbol-function 'agent-shell-viewport--buffer)
+                   (lambda (&rest _) nil)))
+          (write-region (concat "---\n"
+                                "agent: \"Claude\"\n"
+                                "---\n"
+                                "\n"
+                                "# Agent Shell Transcript\n"
+                                "\n"
+                                "## User (2026-08-04 10:43:15)\n")
+                        nil file nil 'no-message)
+          (setq agent-shell--transcript-file file)
+          ;; The prompt-seeded title lands in the header.
+          (agent-shell--set-session-title "Seeded from the first prompt")
+          (with-temp-buffer
+            (insert-file-contents file)
+            (should (string-match-p "^title: \"Seeded from the first prompt\"$"
+                                    (buffer-string))))
+          ;; The agent's generated title replaces it.
+          (agent-shell--set-session-title "Generated summary")
+          (with-temp-buffer
+            (insert-file-contents file)
+            (should (string-match-p "^title: \"Generated summary\"$"
+                                    (buffer-string)))
+            (should-not (string-match-p "Seeded from the first prompt"
+                                        (buffer-string)))))
+      (delete-file file))))
+
 (ert-deftest agent-shell--separate-transcript-after-agent-message-test ()
   "Ensure a turn ending mid-agent-message leaves a blank-line separator.
 
@@ -5117,6 +5831,86 @@ driven by a single helper on both paths."
           (should (string-prefix-p "Transcript disabled:" (car messages))))
       (when (file-exists-p root)
         (delete-directory root t)))))
+
+(ert-deftest agent-shell--restore-user-message-chunks-form-one-transcript-entry-test ()
+  "Replayed user chunks form one prompt, separated from adjacent agent messages.
+
+Restoring a session (`session/load') replays user submissions as
+`user_message_chunk' notifications.  The branch that writes the
+`## User' header did not separate it from the preceding agent
+message, whose `agent_message_chunk' body ends without a trailing
+newline, so the header glued onto the agent's last words:
+
+    ...retrievable handle?## User (2026-07-20 00:03:04)
+
+The replay path must emit the same blank-line separators the live
+path does, write the prompt raw rather than as a `> ' blockquote,
+and avoid inserting paragraph breaks between chunks of one prompt."
+  (let ((file (make-temp-file "agent-shell-transcript"))
+        (agent-shell--transcript-file nil)
+        ;; Replayed into a plain buffer, which holds no live prompt to
+        ;; render above: what is under test is the transcript the replay
+        ;; writes, not where in a shell it lands.
+        (agent-shell-persistent-prompt-enabled nil)
+        (state (list (cons :buffer (current-buffer))
+                     (cons :active-requests '(((:method . "session/load"))))
+                     (cons :last-entry-type "agent_message_chunk")
+                     (cons :last-agent-message-ids nil)
+                     (cons :last-activity-time nil)
+                     (cons :chunked-group-count 1)
+                     (cons :pending-restore nil)
+                     (cons :agent-config '((:shell-prompt . "> "))))))
+    (setq agent-shell--transcript-file file)
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell--emit-event) #'ignore)
+                  ((symbol-function 'agent-shell--ensure-transcript-file)
+                   (lambda () file))
+                  ((symbol-function 'agent-shell--update-text) #'ignore)
+                  ((symbol-function 'agent-shell--update-fragment) #'ignore)
+                  ((symbol-function 'shell-maker-insert-end-of-prompt-marker)
+                   #'ignore))
+          ;; Content left by a replayed agent_message_chunk: a header
+          ;; plus body with NO trailing newline.
+          (write-region (format "## Agent (%s)\n\nretrievable handle?"
+                                (format-time-string "%F %T"))
+                        nil file)
+          (agent-shell--on-notification
+           :state state
+           :acp-notification '((method . "session/update")
+                               (params
+                                (update
+                                 (sessionUpdate . "user_message_chunk")
+                                 (content (type . "text") (text . "next "))))))
+          (agent-shell--on-notification
+           :state state
+           :acp-notification '((method . "session/update")
+                               (params
+                                (update
+                                 (sessionUpdate . "user_message_chunk")
+                                 (content (type . "text") (text . "question"))))))
+          ;; The next notification closes the replayed user prompt.
+          (agent-shell--on-notification
+           :state state
+           :acp-notification '((method . "session/update")
+                               (params
+                                (update
+                                 (sessionUpdate . "agent_message_chunk")
+                                 (content (type . "text") (text . "answer"))))))
+          (with-temp-buffer
+            (insert-file-contents file)
+            ;; The `## User' header must not glue onto the agent body.
+            (should-not (string-search "retrievable handle?## User"
+                                       (buffer-string)))
+            (should (string-search "retrievable handle?\n\n## User"
+                                   (buffer-string)))
+            ;; The prompt is written raw like the live path, not as a
+            ;; `> ' blockquote.
+            (should-not (string-search "> next question" (buffer-string)))
+            (should-not (string-search "next \n\nquestion" (buffer-string)))
+            (should (string-search
+                     "\n\nnext question\n\n\n## Agent"
+                     (buffer-string)))))
+      (delete-file file))))
 
 (ert-deftest agent-shell-mcp-servers-test ()
   "Test `agent-shell-mcp-servers' function normalization."
@@ -6464,6 +7258,294 @@ splice back in."
     (should (equal (map-nested-elt (car failure) '(message))
                    "Agent repeated a session/list cursor"))))
 
+(ert-deftest agent-shell--initiate-handshake-reads-session-index-advert-test ()
+  "Test `:supports-session-index' follows the agent's AIR capabilities.
+
+The agent advertises \"sessionIndex\" in the initialize response's
+top-level `_meta.jetbrains.air.capabilities' only to a client that named
+it; an older agent never does."
+  (dolist (case '((((_meta (jetbrains (air (version . 1)
+                                           (capabilities . ["sessionIndex"
+                                                            "sessionArchive"]))))) . t)
+                  (((_meta (jetbrains (air (version . 1)
+                                           (capabilities . ["asyncTasks"]))))) . nil)
+                  (((protocolVersion . 1)) . nil)))
+    (with-temp-buffer
+      (let ((agent-shell--state (agent-shell--make-state :buffer (current-buffer))))
+        (map-put! agent-shell--state :supports-session-index 'unset)
+        (cl-letf (((symbol-function 'agent-shell--update-bootstrapping-fragment)
+                   #'ignore)
+                  ((symbol-function 'agent-shell--emit-event) #'ignore)
+                  ((symbol-function 'agent-shell--send-request)
+                   (cl-function
+                    (lambda (&key on-success &allow-other-keys)
+                      (funcall on-success (car case))))))
+          (agent-shell--initiate-handshake
+           :shell-buffer (current-buffer)
+           :on-initiated #'ignore))
+        (should (eq (map-elt agent-shell--state :supports-session-index)
+                    (cdr case)))))))
+
+(ert-deftest agent-shell--initiate-handshake-reads-batch-get-advert-test ()
+  "Only an agent advertising sessionBatchGet enables batch title lookup."
+  (dolist (case '(("sessionBatchGet" . t) ("sessionIndex" . nil)))
+    (with-temp-buffer
+      (let ((agent-shell--state (agent-shell--make-state :buffer (current-buffer))))
+        (cl-letf (((symbol-function 'agent-shell--update-bootstrapping-fragment) #'ignore)
+                  ((symbol-function 'agent-shell--emit-event) #'ignore)
+                  ((symbol-function 'agent-shell--send-request)
+                   (cl-function
+                    (lambda (&key on-success &allow-other-keys)
+                      (funcall on-success
+                               `((_meta (jetbrains (air (version . 1)
+                                                       (capabilities . [,(car case)]))))))))))
+          (agent-shell--initiate-handshake :shell-buffer (current-buffer)
+                                           :on-initiated #'ignore))
+        (should (eq (map-elt agent-shell--state :supports-session-batch-get)
+                    (cdr case)))))))
+
+(ert-deftest agent-shell--make-session-list-request-test ()
+  "Test the `session/list' request matches acp.el's, plus AIR options."
+  (should (equal (agent-shell--make-session-list-request :cwd "/tmp/")
+                 (acp-make-session-list-request :cwd "/tmp/")))
+  (should (equal (agent-shell--make-session-list-request :cwd "/tmp/" :cursor "c")
+                 (acp-make-session-list-request :cwd "/tmp/" :cursor "c")))
+  (should (equal (agent-shell--make-session-list-request
+                  :cwd "/tmp/" :index-options '((limit . 200)))
+                 '((:method . "session/list")
+                   (:params (cwd . "/tmp")
+                            (_meta (jetbrains (air (version . 1)
+                                                   (list (limit . 200))))))))))
+
+(ert-deftest agent-shell--session-index-list-options-test ()
+  "Test the AIR list options omit unset values instead of sending nil.
+
+A nil `includeWorktrees' would serialize as {}, which the agent rejects."
+  (let ((agent-shell-session-list-include-worktrees nil))
+    (should (equal (agent-shell--session-index-list-options nil)
+                   '((limit . 200))))
+    (should (equal (agent-shell--session-index-list-options "archived")
+                   '((limit . 200) (archived . "archived")))))
+  (let ((agent-shell-session-list-include-worktrees t))
+    (should (equal (agent-shell--session-index-list-options "all")
+                   '((limit . 200) (includeWorktrees . t) (archived . "all"))))))
+
+(ert-deftest agent-shell--list-sessions-sends-index-options-on-every-page-test ()
+  "Test every page resends identical AIR list options with the session index.
+
+The agent binds a cursor to the options it was issued for and answers
+-32602 when a later page differs."
+  (let ((agent-shell-session-list-page-limit nil)
+        (agent-shell-session-list-include-worktrees t)
+        failure
+        requests
+        sessions)
+    (cl-letf (((symbol-function 'agent-shell--send-request)
+               (lambda (&rest args)
+                 (let* ((request (plist-get args :request))
+                        (cursor (map-nested-elt request '(:params cursor))))
+                   (push request requests)
+                   (funcall
+                    (plist-get args :on-success)
+                    (if cursor
+                        '((sessions . [((sessionId . "session-2"))]))
+                      '((sessions . [((sessionId . "session-1"))])
+                        (nextCursor . "page-2"))))))))
+      (agent-shell--list-sessions
+       :state '((:client . test-client) (:supports-session-index . t))
+       :cwd "/tmp"
+       :buffer (current-buffer)
+       :archived "all"
+       :on-success (lambda (result) (setq sessions result))
+       :on-failure (lambda (&rest args) (setq failure args))))
+    (setq requests (nreverse requests))
+    (should-not failure)
+    (should (equal (mapcar (lambda (request)
+                             (map-nested-elt request '(:params cursor)))
+                           requests)
+                   '(nil "page-2")))
+    (dolist (request requests)
+      (should (equal (map-nested-elt request '(:params _meta jetbrains air))
+                     '((version . 1)
+                       (list (limit . 200)
+                             (includeWorktrees . t)
+                             (archived . "all"))))))
+    (should (equal (mapcar (lambda (session) (map-elt session 'sessionId))
+                           sessions)
+                   '("session-1" "session-2")))))
+
+(ert-deftest agent-shell--list-sessions-omits-index-options-without-capability-test ()
+  "Test the request carries no `_meta' when the agent lacks the session index.
+
+`:archived' is ignored, since an older agent knows no such option."
+  (let ((agent-shell-session-list-page-limit nil)
+        requests)
+    (cl-letf (((symbol-function 'agent-shell--send-request)
+               (lambda (&rest args)
+                 (let ((request (plist-get args :request)))
+                   (push request requests)
+                   (funcall (plist-get args :on-success)
+                            (if (map-nested-elt request '(:params cursor))
+                                '((sessions . []))
+                              '((sessions . []) (nextCursor . "page-2"))))))))
+      (agent-shell--list-sessions
+       :state '((:client . test-client))
+       :cwd "/tmp"
+       :buffer (current-buffer)
+       :archived "archived"
+       :on-success #'ignore
+       :on-failure #'ignore))
+    (should (equal (nreverse requests)
+                   (list (acp-make-session-list-request :cwd "/tmp")
+                         (acp-make-session-list-request :cwd "/tmp"
+                                                        :cursor "page-2"))))))
+
+(ert-deftest agent-shell--initiate-session-list-and-load-keeps-index-order-test ()
+  "Test the session index's order is kept, and other agents' is re-sorted.
+
+The index orders by last prompt; re-sorting by `updatedAt' would undo it."
+  (dolist (case '((t . ("older-update" "newer-update"))
+                  (nil . ("newer-update" "older-update"))))
+    (with-temp-buffer
+      (let ((agent-shell-session-strategy 'prompt)
+            offered)
+        (setq-local agent-shell--state
+                    (list (cons :buffer (current-buffer))
+                          (cons :client 'test-client)
+                          (cons :supports-session-index (car case))))
+        (cl-letf (((symbol-function 'agent-shell--state)
+                   (lambda () agent-shell--state))
+                  ((symbol-function 'agent-shell--update-bootstrapping-fragment)
+                   #'ignore)
+                  ((symbol-function 'agent-shell--emit-event) #'ignore)
+                  ((symbol-function 'agent-shell-cwd) (lambda () "/tmp"))
+                  ((symbol-function 'agent-shell--resolve-path) (lambda (path) path))
+                  ((symbol-function 'agent-shell--list-sessions)
+                   (cl-function
+                    (lambda (&key on-success &allow-other-keys)
+                      (funcall on-success
+                               '(((sessionId . "older-update")
+                                  (updatedAt . "2026-01-01T00:00:00Z"))
+                                 ((sessionId . "newer-update")
+                                  (updatedAt . "2026-02-01T00:00:00Z")))))))
+                  ((symbol-function 'agent-shell--prompt-select-session)
+                   (lambda (acp-sessions &rest _)
+                     (setq offered acp-sessions)
+                     :other-shell)))
+          (agent-shell--initiate-session-list-and-load
+           :shell-buffer (current-buffer)
+           :on-session-init #'ignore))
+        (should (equal (mapcar (lambda (session) (map-elt session 'sessionId))
+                               offered)
+                       (cdr case)))))))
+
+(ert-deftest agent-shell--initiate-session-list-and-load-show-archived-test ()
+  "Test choosing to show archived sessions lists them all and prompts again.
+
+Only an agent with the session index is offered the choice, and the
+second prompt, which already holds archived sessions, does not offer it."
+  (dolist (supported '(t nil))
+    (with-temp-buffer
+      (let ((agent-shell-session-strategy 'prompt)
+            (listed-archived nil)
+            (offers nil))
+        (setq-local agent-shell--state
+                    (list (cons :buffer (current-buffer))
+                          (cons :client 'test-client)
+                          (cons :supports-session-index supported)))
+        (cl-letf (((symbol-function 'agent-shell--state)
+                   (lambda () agent-shell--state))
+                  ((symbol-function 'agent-shell--update-bootstrapping-fragment)
+                   #'ignore)
+                  ((symbol-function 'agent-shell--emit-event) #'ignore)
+                  ((symbol-function 'agent-shell-cwd) (lambda () "/tmp"))
+                  ((symbol-function 'agent-shell--resolve-path) (lambda (path) path))
+                  ((symbol-function 'agent-shell--list-sessions)
+                   (cl-function
+                    (lambda (&key archived on-success &allow-other-keys)
+                      (push archived listed-archived)
+                      (funcall on-success '(((sessionId . "s1")))))))
+                  ((symbol-function 'agent-shell--prompt-select-session)
+                   (lambda (_acp-sessions &optional offer-archived)
+                     (push offer-archived offers)
+                     (if (and offer-archived (= (length offers) 1))
+                         :show-archived
+                       :other-shell))))
+          (agent-shell--initiate-session-list-and-load
+           :shell-buffer (current-buffer)
+           :on-session-init #'ignore))
+        (if supported
+            (progn
+              (should (equal (reverse listed-archived) '(nil "all")))
+              (should (equal (reverse offers) '(t nil))))
+          (should (equal listed-archived '(nil)))
+          (should (equal offers '(nil))))))))
+
+(ert-deftest agent-shell--prompt-select-session-offers-archived-test ()
+  "Test the picker offers archived sessions only when asked to."
+  (let ((noninteractive nil)
+        (session '((sessionId . "session-1") (title . "First")
+                   (cwd . "/home/user/project") (updatedAt . "2026-01-19T14:00:00Z")))
+        (offered-labels nil))
+    (cl-letf (((symbol-function 'agent-shell-buffers) (lambda () nil))
+              ((symbol-function 'agent-shell--emit-event) #'ignore)
+              ((symbol-function 'completing-read)
+               (lambda (_prompt collection &rest _)
+                 (setq offered-labels (all-completions "" collection))
+                 (or (car (member "Show archived sessions" offered-labels))
+                     "New shell"))))
+      (should (eq (agent-shell--prompt-select-session (list session) t)
+                  :show-archived))
+      (should (member "Show archived sessions" offered-labels))
+      (should-not (agent-shell--prompt-select-session (list session)))
+      (should-not (member "Show archived sessions" offered-labels)))))
+
+(ert-deftest agent-shell--refresh-session-title-batch-get-test ()
+  "Refresh a retained session's title by ID when batch lookup is advertised."
+  (with-temp-buffer
+    (let ((agent-shell--state '((:client . test-client)
+                                (:supports-session-list . t)
+                                (:supports-session-batch-get . t)
+                                (:session (:id . "old-session") (:title . "Existing title"))))
+          request callback)
+      (cl-letf (((symbol-function 'acp-send-request)
+                 (lambda (&rest args)
+                   (setq request (plist-get args :request)
+                         callback (plist-get args :on-success))))
+                ((symbol-function 'agent-shell--update-transcript-title) #'ignore)
+                ((symbol-function 'agent-shell-viewport--buffer) #'ignore)
+                ((symbol-function 'agent-shell--emit-event) #'ignore))
+        (agent-shell--refresh-session-title)
+        (should (equal request '((:method . "_session/batch_get")
+                                 (:params (sessionIds . ["old-session"])))))
+        (funcall callback '((sessions . [])))
+        (should (equal (map-nested-elt agent-shell--state '(:session :title)) "Existing title"))
+        (funcall callback '((sessions . [((sessionId . "old-session")
+                                          (title . "Archived title"))])))
+        (should (equal (map-nested-elt agent-shell--state '(:session :title)) "Archived title"))))))
+
+(ert-deftest agent-shell--refresh-session-title-sends-index-options-test ()
+  "Test the title refresh asks the session index for its list when supported."
+  (dolist (supported '(t nil))
+    (with-temp-buffer
+      (let ((agent-shell-session-list-include-worktrees nil)
+            sent)
+        (setq-local agent-shell--state
+                    (list (cons :client 'test-client)
+                          (cons :supports-session-list t)
+                          (cons :supports-session-index supported)
+                          (cons :session (list (cons :id "session-123")))))
+        (cl-letf (((symbol-function 'agent-shell--resolve-path) (lambda (path) path))
+                  ((symbol-function 'acp-send-request)
+                   (lambda (&rest args) (setq sent (plist-get args :request)))))
+          (agent-shell--refresh-session-title))
+        (should (equal sent
+                       (if supported
+                           (agent-shell--make-session-list-request
+                            :cwd default-directory
+                            :index-options '((limit . 200)))
+                         (acp-make-session-list-request :cwd default-directory))))))))
+
 (ert-deftest agent-shell--resume-failure-message-test ()
   "Test the resume failure message includes the agent's reason when given."
   (should (equal (agent-shell--resume-failure-message :session-id "abc"
@@ -7118,6 +8200,21 @@ other unknown ones."
         (should-error (agent-shell--select-session-via-function :acp-sessions sessions)
                       :type 'user-error)))))
 
+(ert-deftest agent-shell--select-session-via-function-prompt-offers-archived-test ()
+  "Test a function strategy returning `prompt' passes OFFER-ARCHIVED to the picker.
+The picker can then return `:show-archived', which the caller handles."
+  (let ((agent-shell-session-strategy (lambda (_context) 'prompt))
+        (sessions '(((sessionId . "session-1"))))
+        (picker-args nil))
+    (cl-letf (((symbol-function 'agent-shell--prompt-select-session)
+               (lambda (&rest args)
+                 (setq picker-args args)
+                 :show-archived)))
+      (should (eq (agent-shell--select-session-via-function
+                   :acp-sessions sessions :offer-archived t)
+                  :show-archived))
+      (should (equal picker-args (list sessions t))))))
+
 (ert-deftest agent-shell--initiate-session-strategy-new-skips-list-load ()
   "Test `agent-shell--initiate-session' skips list/load when strategy is `new'."
   (with-temp-buffer
@@ -7526,6 +8623,144 @@ A decorator returning nil or erroring leaves the request unchanged."
       (should (string-match-p "abc-123" label))
       (should (string-match-p "project" label))
       (should (string-match-p "My session" label)))))
+
+(defun agent-shell-tests--air-session (air &rest fields)
+  "Return a session alist with FIELDS and AIR under _meta.jetbrains.air."
+  (append fields `((_meta . ((jetbrains . ((air . ,air))))))))
+
+(ert-deftest agent-shell--air-session-field-test ()
+  "Test `agent-shell--air-session-field' reads _meta.jetbrains.air fields."
+  (let ((session (agent-shell-tests--air-session
+                  '((state . "running") (archived . nil))
+                  '(sessionId . "s1"))))
+    (should (equal (agent-shell--air-session-field session 'state) "running"))
+    (should-not (agent-shell--air-session-field session 'archived))
+    (should-not (agent-shell--air-session-field session 'model))
+    (should-not (agent-shell--air-session-field '((sessionId . "s1")) 'state))))
+
+(ert-deftest agent-shell--session-column-value-date-prefers-last-prompt-test ()
+  "Test the date column prefers lastPromptAt over updatedAt."
+  (let ((session (agent-shell-tests--air-session
+                  '((lastPromptAt . "2025-06-15T12:00:00Z"))
+                  '(updatedAt . "2024-03-01T12:00:00Z")
+                  '(createdAt . "2024-01-01T12:00:00Z"))))
+    (should (equal (agent-shell--session-column-value 'date session)
+                   (agent-shell--format-session-date "2025-06-15T12:00:00Z")))
+    (should (equal (agent-shell--session-column-value
+                    'date '((updatedAt . "2024-03-01T12:00:00Z")
+                            (createdAt . "2024-01-01T12:00:00Z")))
+                   (agent-shell--format-session-date "2024-03-01T12:00:00Z")))))
+
+(ert-deftest agent-shell--session-column-value-state-test ()
+  "Test the state column labels and faces for each AIR session state."
+  (dolist (case '(("running" "running" agent-shell-session-state-running)
+                  ("requires_action" "needs input" agent-shell-session-state-needs-input)
+                  ("error" "error" agent-shell-session-state-error)
+                  ("idle" "" nil)))
+    (let ((session (agent-shell-tests--air-session
+                    `((state . ,(nth 0 case))))))
+      (should (equal (agent-shell--session-column-value 'state session)
+                     (nth 1 case)))
+      (should (eq (agent-shell--session-column-face 'state session)
+                  (nth 2 case)))))
+  (should (equal (agent-shell--session-column-value 'state '((sessionId . "s1")))
+                 ""))
+  (should-not (agent-shell--session-column-face 'state '((sessionId . "s1")))))
+
+(ert-deftest agent-shell--session-column-value-title-markers-test ()
+  "Test the title column marks forked and archived sessions."
+  (should (equal (agent-shell--session-column-value
+                  'title (agent-shell-tests--air-session
+                          '((forkedFrom . "parent") (archived . nil))
+                          '(title . "Child")))
+                 "↳ Child"))
+  (should (equal (agent-shell--session-column-value
+                  'title (agent-shell-tests--air-session
+                          '((archived . t))
+                          '(title . "Old")))
+                 "Old [archived]"))
+  (should (equal (agent-shell--session-column-value
+                  'title (agent-shell-tests--air-session
+                          '((archived . nil))
+                          '(title . "Plain")))
+                 "Plain")))
+
+(ert-deftest agent-shell--session-column-value-model-test ()
+  "Test the model column shows the AIR model or nothing."
+  (should (equal (agent-shell--session-column-value
+                  'model (agent-shell-tests--air-session
+                          '((model . "claude-opus-5-5"))))
+                 "claude-opus-5-5"))
+  (should (equal (agent-shell--session-column-value 'model '((sessionId . "s1")))
+                 "")))
+
+(ert-deftest agent-shell--session-selection-columns-test ()
+  "Test session selection columns adapt to the listed sessions."
+  (let ((agent-shell-show-session-id nil)
+        (agent-shell-show-session-model nil)
+        (plain '((sessionId . "p") (title . "Plain")))
+        (idle (agent-shell-tests--air-session
+               '((archived . nil) (model . "claude-opus-5-5"))))
+        (running (agent-shell-tests--air-session
+                  '((state . "running") (model . "claude-opus-5-5")))))
+    (should (equal (agent-shell--session-selection-columns)
+                   '(directory title date)))
+    (should (equal (agent-shell--session-selection-columns (list plain idle))
+                   '(directory title date)))
+    (should (equal (agent-shell--session-selection-columns (list plain running))
+                   '(directory title date state)))
+    (let ((agent-shell-show-session-id t))
+      (should (equal (agent-shell--session-selection-columns (list running))
+                     '(directory title date state session-id))))
+    (let ((agent-shell-show-session-model t))
+      (should (equal (agent-shell--session-selection-columns (list plain))
+                     '(directory title date)))
+      (should (equal (agent-shell--session-selection-columns (list running))
+                     '(directory title date state model))))))
+
+(ert-deftest agent-shell--session-choice-label-without-meta-unchanged-test ()
+  "Test rows without _meta render exactly as before AIR support."
+  (let* ((agent-shell-show-session-id nil)
+         (agent-shell-show-session-model t)
+         (session '((sessionId . "s1")
+                    (title . "My session")
+                    (cwd . "/home/user/project")
+                    (updatedAt . "2026-01-19T14:00:00Z")))
+         (columns (agent-shell--session-selection-columns (list session)))
+         (date (agent-shell--format-session-date "2026-01-19T14:00:00Z")))
+    (should (equal columns '(directory title date)))
+    (should (equal-including-properties (agent-shell--session-choice-label
+                    :acp-session session
+                    :max-widths '((directory . 10) (title . 15))
+                    :columns columns)
+                   (concat (propertize "project    " 'face 'agent-shell-session-directory)
+                           (propertize "My session      " 'face 'agent-shell-session-title)
+                           (propertize date 'face 'agent-shell-session-date))))))
+
+(ert-deftest agent-shell--session-choice-label-state-column-test ()
+  "Test the state column pads blank values and faces non-idle states."
+  (let* ((agent-shell-show-session-id nil)
+         (agent-shell-show-session-model nil)
+         (idle (agent-shell-tests--air-session
+                '((state . "idle")) '(title . "A") '(cwd . "/p")))
+         (waiting (agent-shell-tests--air-session
+                   '((state . "requires_action")) '(title . "B") '(cwd . "/p")))
+         (columns (agent-shell--session-selection-columns (list idle waiting)))
+         (max-widths '((directory . 1) (title . 1) (date . 5) (state . 11))))
+    (should (equal columns '(directory title date state)))
+    (should (string-suffix-p
+             "needs input"
+             (agent-shell--session-choice-label
+              :acp-session waiting :max-widths max-widths :columns columns)))
+    (let ((label (agent-shell--session-choice-label
+                  :acp-session waiting :max-widths max-widths :columns columns)))
+      (should (eq (get-text-property (1- (length label)) 'face label)
+                  'agent-shell-session-state-needs-input)))
+    ;; Idle leaves the trailing state column blank.
+    (should (string-suffix-p
+             "unknown-time"
+             (agent-shell--session-choice-label
+              :acp-session idle :max-widths max-widths :columns columns)))))
 
 (ert-deftest agent-shell--session-id-indicator-disabled-test ()
   "Test `agent-shell--session-id-indicator' returns nil when disabled."
@@ -8449,6 +9684,28 @@ taller than a line."
             (should (eq (car-safe image) 'image))
             (should (equal (image-property image :scale) 1))))
       (delete-file icon-file))))
+;;; Tests for the rate-limit indicator
+
+(ert-deftest agent-shell--mode-line-format-includes-rate-limit-test ()
+  "Test the mode line shows the rate-limit indicator when there's no header."
+  (with-temp-buffer
+    ;; Only the mode check matters here, not the mode's setup.
+    (setq major-mode 'agent-shell-mode)
+    (setq-local agent-shell--state
+                `((:session . ((:id . "abc")))
+                  (:usage . ((:rate-limits
+                              . (((:type . "five_hour")
+                                  (:status . "rejected")
+                                  (:utilization . 1.0)
+                                  (:resets-at . ,(+ (truncate (float-time)) 3600)))))))))
+    (cl-letf (((symbol-function 'agent-shell--state)
+               (lambda () agent-shell--state))
+              ((symbol-function 'agent-shell--busy-indicator-frame)
+               (lambda () nil)))
+      (let ((agent-shell-header-style nil))
+        (should (string-match-p "➤ 5h 100%% resets "
+                                (substring-no-properties
+                                 (agent-shell--mode-line-format))))))))
 
 (ert-deftest agent-shell-viewport-next-page-allows-busy-history-navigation-test ()
   "Test `agent-shell-viewport-next-page' allows history navigation while busy."
@@ -10158,7 +11415,131 @@ agent activity; consecutive user chunks stay in the same turn."
       (agent-shell--append-restore-notification state notif))
     (should (= 1 (length (agent-shell-tests--pending-restore-prompt-turns state))))))
 
-(cl-defun agent-shell-tests--render-pending-restore (&key last-entry-type typed-input undo kill-input)
+(defun agent-shell-tests--make-compaction-update (kind &rest fields)
+  "Build a `session/update' notification of KIND carrying FIELDS.
+FIELDS is an alist of the update's other keys, such as `compactionId'."
+  `((method . "session/update")
+    (params . ((update . ((sessionUpdate . ,kind) ,@(car fields)))))))
+
+(defun agent-shell-tests--compaction-content-text (notification)
+  "Return the text of NOTIFICATION's first tool-call content block."
+  (map-nested-elt (aref (map-nested-elt notification '(params update content)) 0)
+                  '(content text)))
+
+(ert-deftest agent-shell--compaction-as-tool-call-opens-a-tool-call-test ()
+  "The first update for a compaction opens the tool call the legacy path drew."
+  (let* ((state (list (cons :tool-calls nil) (cons :compaction-summaries nil)))
+         (notification (agent-shell--compaction-as-tool-call
+                        state
+                        '((sessionUpdate . "compaction_update")
+                          (compactionId . "c1")
+                          (status . "in_progress")))))
+    (should (equal (map-nested-elt notification '(params update sessionUpdate)) "tool_call"))
+    (should (equal (map-nested-elt notification '(params update toolCallId)) "c1"))
+    (should (equal (map-nested-elt notification '(params update title)) "Compact conversation"))
+    (should (equal (map-nested-elt notification '(params update kind)) "think"))
+    (should (equal (map-nested-elt notification '(params update status)) "in_progress"))))
+
+(ert-deftest agent-shell--compaction-as-tool-call-updates-a-known-one-test ()
+  "A later update for the same compaction updates its tool call with the summary."
+  (let* ((state (list (cons :tool-calls '(("c1" . ((:title . "Compact conversation")))))
+                      (cons :compaction-summaries nil)))
+         (notification (agent-shell--compaction-as-tool-call
+                        state
+                        '((sessionUpdate . "compaction_update")
+                          (compactionId . "c1")
+                          (status . "completed")
+                          (summary . [((type . "text") (text . "We fixed restore."))])))))
+    (should (equal (map-nested-elt notification '(params update sessionUpdate))
+                   "tool_call_update"))
+    (should (equal (map-nested-elt notification '(params update status)) "completed"))
+    (should (equal (agent-shell-tests--compaction-content-text notification)
+                   "We fixed restore."))))
+
+(ert-deftest agent-shell--compaction-as-tool-call-accumulates-summary-chunks-test ()
+  "Streamed summary chunks build up the tool call's content."
+  (let ((state (list (cons :tool-calls '(("c1" . ((:title . "Compact conversation")))))
+                     (cons :compaction-summaries nil))))
+    (agent-shell--compaction-as-tool-call
+     state '((sessionUpdate . "compaction_summary_chunk")
+             (compactionId . "c1")
+             (content . ((type . "text") (text . "We fixed ")))))
+    (let ((notification (agent-shell--compaction-as-tool-call
+                         state '((sessionUpdate . "compaction_summary_chunk")
+                                 (compactionId . "c1")
+                                 (content . ((type . "text") (text . "restore.")))))))
+      (should (equal (map-nested-elt notification '(params update status)) "in_progress"))
+      (should (equal (agent-shell-tests--compaction-content-text notification)
+                     "We fixed restore.")))
+    ;; A terminal update without its own summary keeps the streamed one.
+    (let ((notification (agent-shell--compaction-as-tool-call
+                         state '((sessionUpdate . "compaction_update")
+                                 (compactionId . "c1")
+                                 (status . "completed")))))
+      (should (equal (agent-shell-tests--compaction-content-text notification)
+                     "We fixed restore.")))))
+
+(ert-deftest agent-shell--compaction-as-tool-call-reports-failure-test ()
+  "A failed compaction shows its error; a cancelled one reads as interrupted."
+  (let* ((state (list (cons :tool-calls nil) (cons :compaction-summaries nil)))
+         (failed (agent-shell--compaction-as-tool-call
+                  state '((sessionUpdate . "compaction_update")
+                          (compactionId . "c1")
+                          (status . "failed")
+                          (error . "context too small"))))
+         (cancelled (agent-shell--compaction-as-tool-call
+                     state '((sessionUpdate . "compaction_update")
+                             (compactionId . "c2")
+                             (status . "cancelled")))))
+    (should (equal (map-nested-elt failed '(params update status)) "failed"))
+    (should (equal (agent-shell-tests--compaction-content-text failed)
+                   "Compaction failed: context too small"))
+    (should (equal (map-nested-elt cancelled '(params update status)) "interrupted"))))
+
+(ert-deftest agent-shell--dispatch-notification-renders-compaction-as-tool-call-test ()
+  "`compaction_update' renders through the tool-call path, not as unhandled."
+  (let ((state (list (cons :buffer (current-buffer))
+                     (cons :tool-calls nil)
+                     (cons :compaction-summaries nil)
+                     (cons :last-entry-type nil)))
+        rendered)
+    (cl-letf (((symbol-function 'agent-shell--render-tool-call-fragment)
+               (lambda (&rest args) (push (plist-get args :tool-call-id) rendered)))
+              ((symbol-function 'agent-shell--emit-event) #'ignore)
+              ((symbol-function 'agent-shell--cancel-idle-timer) #'ignore)
+              ((symbol-function 'agent-shell--activity-group-note-entry-type) #'ignore))
+      (agent-shell--dispatch-notification
+       :state state
+       :acp-notification (agent-shell-tests--make-compaction-update
+                          "compaction_update"
+                          '((compactionId . "c1") (status . "completed")
+                            (summary . [((type . "text") (text . "Summary."))])))))
+    (should (equal rendered '("c1")))
+    (should (equal (map-nested-elt state '(:tool-calls "c1" :title))
+                   "Compact conversation"))
+    (should (equal (map-nested-elt state '(:tool-calls "c1" :status)) "completed"))))
+
+(ert-deftest agent-shell--pending-restore-keeps-compaction-with-the-first-prompt-test ()
+  "A replayed compaction opens the first turn instead of becoming a prompt.
+`first-last' then shows the compaction followed by the first real prompt."
+  (let ((state (list (cons :pending-restore (agent-shell--make-pending-restore)))))
+    (dolist (notif (list
+                    (agent-shell-tests--make-compaction-update
+                     "compaction_update" '((compactionId . "c1") (status . "completed")))
+                    (agent-shell-tests--make-session-update "user_message_chunk" "first")
+                    (agent-shell-tests--make-session-update "agent_message_chunk" "answer")
+                    (agent-shell-tests--make-session-update "user_message_chunk" "second")
+                    (agent-shell-tests--make-session-update "agent_message_chunk" "done")))
+      (agent-shell--append-restore-notification state notif))
+    (let ((prompt-turns (agent-shell-tests--pending-restore-prompt-turns state)))
+      (should (= 2 (length prompt-turns)))
+      (should (equal (mapcar (lambda (notif)
+                               (map-nested-elt notif '(params update sessionUpdate)))
+                             (nth 0 prompt-turns))
+                     '("compaction_update" "user_message_chunk" "agent_message_chunk"))))))
+
+(cl-defun agent-shell-tests--render-pending-restore
+    (&key last-entry-type typed-input undo kill-input transcript-file)
   "Restore a single replayed turn ending in LAST-ENTRY-TYPE.
 
 Drives `agent-shell--render-pending-restore' as a `session/load' whose
@@ -10172,6 +11553,9 @@ completes.  UNDO undoes once after the replay settles.  KILL-INPUT
 runs `comint-kill-input' once it settles, which clears whatever comint
 considers unsent input and leaves the rest of the buffer alone.
 
+With TRANSCRIPT-FILE, the shell writes its transcript there, so a caller
+can assert on what the close path appended.
+
 Returns the resulting buffer string, with the live prompt trailing."
   (let* ((buffer (generate-new-buffer " *agent-shell-restore-test*"))
          (fake-process (start-process "fake-agent" buffer "cat")))
@@ -10181,6 +11565,7 @@ Returns the resulting buffer string, with the live prompt trailing."
           (comint-mode)
           (setq-local comint-prompt-regexp "^Claude> ")
           (buffer-enable-undo)
+          (setq-local agent-shell--transcript-file transcript-file)
           (let ((state (list (cons :buffer (current-buffer))
                              (cons :active-requests nil)
                              (cons :last-entry-type nil)
@@ -10194,6 +11579,11 @@ Returns the resulting buffer string, with the live prompt trailing."
                       ;; Emitting reads shell state, which this bare
                       ;; comint buffer has no business carrying.
                       ((symbol-function 'agent-shell--emit-event) #'ignore)
+                      ;; Creating the transcript requires a real
+                      ;; `agent-shell-mode' buffer; the caller's file
+                      ;; already exists.
+                      ((symbol-function 'agent-shell--ensure-transcript-file)
+                       (lambda () transcript-file))
                       ((symbol-function 'agent-shell--effective-restore-verbosity)
                        (lambda (_state) 'last))
                       ((symbol-function 'agent-shell--replay-turn)
@@ -10205,6 +11595,10 @@ Returns the resulting buffer string, with the live prompt trailing."
                            (let ((inhibit-read-only t))
                              (goto-char (point-max))
                              (insert "Claude> replayed"))
+                           ;; The real dispatch writes each replayed entry
+                           ;; to the transcript as it renders it.
+                           (agent-shell--append-transcript
+                            :text "replayed" :file-path agent-shell--transcript-file)
                            (map-put! state :last-entry-type last-entry-type)))))
               ;; A live prompt awaiting input, emitted the way shell-maker
               ;; emits it before the load completes, so `comint-last-prompt'
@@ -10292,6 +11686,24 @@ message."
                   :kill-input t)
                  "Claude> replayedClaude> ")))
 
+(ert-deftest agent-shell--render-pending-restore-leaves-transcript-alone-test ()
+  "Test a restore writes nothing to the transcript.
+A restored shell starts a new transcript file, and the turns it replays
+are already in the file of the shell that ran them.  Writing them again
+gave every restore a copy of the replayed turns, stamped with the time
+of the restore."
+  (let ((file (make-temp-file "agent-shell-transcript"))
+        (before "## User (2026-08-05 10:00:00)\n\nearlier prompt\n\n"))
+    (unwind-protect
+        (progn
+          (write-region before nil file)
+          (agent-shell-tests--render-pending-restore
+           :last-entry-type "user_message_chunk" :transcript-file file)
+          (with-temp-buffer
+            (insert-file-contents file)
+            (should (equal (buffer-string) before))))
+      (delete-file file))))
+
 (ert-deftest agent-shell--use-session-load-p-modes ()
   "Test `agent-shell--use-session-load-p' across verbosity/protocol combinations."
   ;; `last' mode forces session/load when supported
@@ -10373,6 +11785,52 @@ message."
                        '("session/list" "session/load")))
         (should session-init-called)
         (should-not (map-elt agent-shell--state :pending-restore))))))
+
+(ert-deftest agent-shell-stamp-message-id-covers-the-whole-block-test ()
+  "Every char of a streamed block carries its message id.
+
+The stamp runs per chunk over a block that grows per chunk, so it only
+writes the part not stamped yet (see `agent-shell--stamp-message-id').
+`agent-shell--message-id-at-point' has to answer from anywhere in the
+message regardless, including text written before the optimisation's
+starting point and a label rewritten after it."
+  (with-temp-buffer
+    (insert "padding")
+    (let ((block-start (point)))
+      (insert "first chunk")
+      (agent-shell--stamp-message-id block-start (point) "m1")
+      ;; A second chunk lands at the end, as streaming does.
+      (insert " second chunk")
+      (agent-shell--stamp-message-id block-start (point) "m1")
+      ;; A third, to prove the walk back keeps finding the boundary.
+      (insert " third chunk")
+      (agent-shell--stamp-message-id block-start (point) "m1")
+      (let ((block-end (point)))
+        (should (equal (buffer-substring-no-properties block-start block-end)
+                       "first chunk second chunk third chunk"))
+        (dolist (pos (number-sequence block-start (1- block-end)))
+          (should (equal (get-text-property pos 'agent-shell-message-id) "m1")))
+        ;; Text before the block is left alone.
+        (should-not (get-text-property (point-min) 'agent-shell-message-id))))))
+
+(ert-deftest agent-shell-stamp-message-id-restamps-a-rewritten-head-test ()
+  "A block whose head was rewritten is stamped from the start again.
+
+Only a body grows at the end; a label rewrite (a subagent tag arriving,
+say) replaces text at the head, leaving it unstamped while the tail still
+carries the id.  Walking back from the end would stop at that tail and
+miss the new head, so an unstamped first char forces a full stamp."
+  (with-temp-buffer
+    (let ((block-start (point)))
+      (insert "body")
+      (agent-shell--stamp-message-id block-start (point) "m1")
+      ;; Rewrite the head, as a label update does.
+      (goto-char block-start)
+      (insert "label ")
+      (let ((block-end (point-max)))
+        (agent-shell--stamp-message-id block-start block-end "m1")
+        (dolist (pos (number-sequence block-start (1- block-end)))
+          (should (equal (get-text-property pos 'agent-shell-message-id) "m1")))))))
 
 (ert-deftest agent-shell-prompt-begin-position-terminates-on-empty-match-test ()
   "The walk back to a real prompt always makes progress.
@@ -10469,6 +11927,73 @@ render the adjacent real interaction, and move the shell point to its prompt."
                 (should (string-match-p "show me the config" (buffer-string))))
               (with-current-buffer shell-buffer
                 (should (equal (point) second-prompt))))))
+      (kill-buffer viewport-buffer)
+      (kill-buffer shell-buffer))))
+
+(ert-deftest agent-shell-viewport-next-page-preserves-message-id-stamp-test ()
+  "Paging away and back keeps a response's `agent-shell-message-id' readable.
+
+`shell-maker--extract-history' is called with `:trimmed nil' from the
+real paging path, which extracts via `buffer-substring' rather than
+`buffer-substring-no-properties', and `agent-shell-viewport--initialize'
+only `insert's the result -- so a stamp set on the response text in the
+shell buffer survives into the viewport's copy without needing to be
+reapplied.  Point lands past the stamped run, on the blank-line padding
+`agent-shell-ui.el' adds after a block, so this also exercises
+`agent-shell--message-id-at-point''s padding fallback end to end."
+  (let ((shell-buffer (generate-new-buffer " *agent-shell shell*"))
+        (viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
+        (second-prompt nil))
+    (unwind-protect
+        (progn
+          (with-current-buffer shell-buffer
+            (comint-mode)
+            (setq-local major-mode 'agent-shell-mode)
+            (setq-local shell-maker--config
+                        (make-shell-maker-config
+                         :name "agent"
+                         :prompt "Claude> "
+                         :prompt-regexp "Claude> "))
+            (setq-local comint-use-prompt-regexp t)
+            (setq-local comint-prompt-regexp "Claude> ")
+            (insert (propertize "Claude> "
+                                'font-lock-face 'comint-highlight-prompt)
+                    "first question"
+                    (propertize "<shell-maker-end-of-prompt>"
+                                'shell-maker--marker t)
+                    "\n")
+            (let ((response-start (point)))
+              (insert "first answer")
+              (put-text-property response-start (point)
+                                 'agent-shell-message-id "msg-1"))
+            ;; Unstamped padding, as `agent-shell-ui.el' inserts after a block.
+            (insert "\n\n")
+            (setq second-prompt (point))
+            (insert (propertize "Claude> "
+                                'font-lock-face 'comint-highlight-prompt)
+                    "second question"
+                    (propertize "<shell-maker-end-of-prompt>"
+                                'shell-maker--marker t)
+                    "\n"
+                    "second answer\n")
+            (goto-char second-prompt))
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                       (lambda () nil)))
+              (agent-shell-viewport-view-mode)))
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--busy-p)
+                       (lambda (&rest _) nil))
+                      ((symbol-function 'agent-shell-viewport--shell-buffer)
+                       (lambda (&rest _) shell-buffer))
+                      ((symbol-function 'agent-shell-viewport--update-header)
+                       (lambda () nil)))
+              (agent-shell-viewport--initialize
+               :prompt "second question<shell-maker-end-of-prompt>\n"
+               :response "second answer\n")
+              (agent-shell-viewport-next-page :backwards t)
+              (goto-char (point-max))
+              (should (equal (agent-shell--message-id-at-point) "msg-1")))))
       (kill-buffer viewport-buffer)
       (kill-buffer shell-buffer))))
 
@@ -11210,7 +12735,7 @@ interleaved entry that failed to advance it.  Returns a list of
 \(BLOCK-ID . CREATE-NEW) as passed to `agent-shell--update-fragment'."
   (let ((agent-shell--stream-render-interval nil)
         (state (list (cons :last-entry-type nil)
-                     (cons :last-agent-message-id nil)
+                     (cons :last-agent-message-ids nil)
                      (cons :chunked-group-count 0)
                      (cons :active-requests t)
                      (cons :pending-restore nil)
@@ -11369,7 +12894,7 @@ in flight shows its members."
         (agent-shell--stream-render-interval nil)
         (state (list (cons :tool-calls nil)
                      (cons :last-entry-type nil)
-                     (cons :last-agent-message-id nil)
+                     (cons :last-agent-message-ids nil)
                      (cons :activity-group-count 0)
                      (cons :chunked-group-count 0)
                      (cons :request-count 1)
@@ -11419,6 +12944,49 @@ in flight shows its members."
       ;; Turn end folds the group still in flight.
       (agent-shell--collapse-expanded-activity-group state)
       (should (equal '("activity-2" "activity-1") collapsed)))))
+
+(ert-deftest agent-shell--activity-grouping-whitespace-messages-test ()
+  "Blank messages keep activity open; streamed answer text ends it."
+  (dolist (message-id '(nil "answer"))
+    (let ((state (agent-shell--make-state))
+          (agent-shell-activity-group-expand-by-default 'latest)
+          (agent-shell--stream-render-interval nil)
+          (collapsed nil))
+      (map-put! state :active-requests t)
+      (cl-letf (((symbol-function 'agent-shell--update-fragment) #'ignore)
+                ((symbol-function 'agent-shell--collapse-fragment-group)
+                 (lambda (&rest args) (push (plist-get args :block-id) collapsed)))
+                ((symbol-function 'agent-shell--refresh-activity-group-header) #'ignore)
+                ((symbol-function 'agent-shell--append-transcript) #'ignore)
+                ((symbol-function 'agent-shell--make-transcript-tool-call-entry)
+                 (lambda (&rest _) ""))
+                ((symbol-function 'agent-shell--delete-fragment) #'ignore)
+                ((symbol-function 'agent-shell--cancel-idle-timer) #'ignore)
+                ((symbol-function 'agent-shell--emit-event) #'ignore))
+        (cl-flet ((notify (update)
+                    (agent-shell--on-notification
+                     :state state
+                     :acp-notification `((method . "session/update")
+                                         (params (update . ,update))))))
+          (notify '((sessionUpdate . "tool_call") (toolCallId . "A")
+                    (title . "A") (kind . "other") (status . "pending")))
+          (dolist (text '("" "\n" " \t\n"))
+            (notify `((sessionUpdate . "agent_message_chunk")
+                      (messageId . ,message-id)
+                      (content (type . "text") (text . ,text)))))
+          (should-not collapsed)
+          (notify '((sessionUpdate . "tool_call") (toolCallId . "B")
+                    (title . "B") (kind . "other") (status . "pending")))
+          (should (equal (map-nested-elt state '(:tool-calls "A" :group-id))
+                         (map-nested-elt state '(:tool-calls "B" :group-id))))
+          (dolist (text '("\n" "Answer" "\n"))
+            (notify `((sessionUpdate . "agent_message_chunk")
+                      (messageId . ,message-id)
+                      (content (type . "text") (text . ,text)))))
+          (should (equal collapsed '("activity-1")))
+          (notify '((sessionUpdate . "tool_call") (toolCallId . "C")
+                    (title . "C") (kind . "other") (status . "pending")))
+          (should (equal "activity-2" (map-nested-elt state '(:tool-calls "C" :group-id)))))))))
 
 (ert-deftest agent-shell--activity-grouping-late-update-starts-new-group-test ()
   "A message between a tool call and the next starts a fresh group.
@@ -11541,6 +13109,144 @@ completion) and renders no lasting interleaved content."
       (should (equal (map-nested-elt state '(:tool-calls "A" :group-id))
                      (map-nested-elt state '(:tool-calls "B" :group-id)))))
       (kill-buffer buffer))))
+
+(ert-deftest agent-shell--plan-not-duplicated-across-tool-call-and-native-update-test ()
+  "The same ExitPlanMode plan renders once, not once per ACP signal.
+Regression: a tool call's `rawInput.plan' (rendered as \"Proposed plan\")
+and a native `plan' sessionUpdate's entries (rendered as \"Plan\") can
+both describe the same plan for one `ExitPlanMode' call; only the first
+to arrive should render -- see `agent-shell--plan-signal-new-p'."
+  (let* ((buffer (generate-new-buffer " *plan-duplicate-test*"))
+         (state (agent-shell--make-state :buffer buffer))
+         (rendered-plan-block-ids nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell--update-fragment)
+                   (lambda (&rest args)
+                     (let ((block-id (plist-get args :block-id)))
+                       (when (or (equal block-id "plan")
+                                 (string-suffix-p "-plan" block-id))
+                         (push block-id rendered-plan-block-ids)))))
+                  ((symbol-function 'agent-shell--refresh-activity-group-header) #'ignore)
+                  ((symbol-function 'agent-shell--cancel-idle-timer) #'ignore)
+                  ((symbol-function 'agent-shell--emit-event) #'ignore)
+                  ((symbol-function 'agent-shell-make-tool-call-label)
+                   (lambda (&rest _) '((:status . "s") (:title . "t")))))
+      (cl-flet ((notify (update)
+                  (agent-shell--on-notification
+                   :state state
+                   :acp-notification `((method . "session/update")
+                                       (params (update . ,update))))))
+        ;; The tool call announces the plan first.
+        (notify '((sessionUpdate . "tool_call") (toolCallId . "A")
+                  (title . "ExitPlanMode") (kind . "other") (status . "pending")
+                  (rawInput (plan . "Do X"))))
+        ;; The agent also emits a native plan update describing the same
+        ;; plan as a single-step entry.
+        (notify '((sessionUpdate . "plan")
+                  (entries . [((status . "pending") (content . "Do X"))]))))
+      ;; Only the tool call's "Proposed plan" rendered; the native
+      ;; "Plan" update was recognized as the same plan and skipped.
+      (should (equal rendered-plan-block-ids '("A-plan"))))
+      (kill-buffer buffer))))
+
+(ert-deftest agent-shell--plan-not-suppressed-when-genuinely-different-test ()
+  "Genuinely different plan content from each signal both render.
+Guards against over-suppression: a native `plan' update tracking
+different steps than a tool call's markdown plan is real, distinct
+information and must not be dropped."
+  (let* ((buffer (generate-new-buffer " *plan-distinct-test*"))
+         (state (agent-shell--make-state :buffer buffer))
+         (rendered-plan-block-ids nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell--update-fragment)
+                   (lambda (&rest args)
+                     (let ((block-id (plist-get args :block-id)))
+                       (when (or (equal block-id "plan")
+                                 (string-suffix-p "-plan" block-id))
+                         (push block-id rendered-plan-block-ids)))))
+                  ((symbol-function 'agent-shell--refresh-activity-group-header) #'ignore)
+                  ((symbol-function 'agent-shell--cancel-idle-timer) #'ignore)
+                  ((symbol-function 'agent-shell--emit-event) #'ignore)
+                  ((symbol-function 'agent-shell-make-tool-call-label)
+                   (lambda (&rest _) '((:status . "s") (:title . "t")))))
+      (cl-flet ((notify (update)
+                  (agent-shell--on-notification
+                   :state state
+                   :acp-notification `((method . "session/update")
+                                       (params (update . ,update))))))
+        (notify '((sessionUpdate . "tool_call") (toolCallId . "B")
+                  (title . "ExitPlanMode") (kind . "other") (status . "pending")
+                  (rawInput (plan . "Do Y"))))
+        (notify '((sessionUpdate . "plan")
+                  (entries . [((status . "pending") (content . "Step 1"))
+                              ((status . "pending") (content . "Step 2"))]))))
+      (should (equal (sort (copy-sequence rendered-plan-block-ids) #'string<)
+                     '("B-plan" "plan"))))
+      (kill-buffer buffer))))
+
+(ert-deftest agent-shell--plan-not-duplicated-across-native-update-and-permission-request-test ()
+  "The same ExitPlanMode plan is not duplicated via a permission request.
+Regression: `session/request_permission' can carry the same `rawInput.plan'
+as an already-rendered native `plan' sessionUpdate when the agent asks to
+leave plan mode."
+  (let* ((buffer (generate-new-buffer " *plan-duplicate-permission-test*"))
+         (state (agent-shell--make-state :buffer buffer))
+         (rendered-plan-block-ids nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell--update-fragment)
+                   (lambda (&rest args)
+                     (let ((block-id (plist-get args :block-id)))
+                       (when (or (equal block-id "plan")
+                                 (string-suffix-p "-plan" block-id))
+                         (push block-id rendered-plan-block-ids)))))
+                  ((symbol-function 'agent-shell--make-permission-actions) (lambda (&rest _) nil))
+                  ((symbol-function 'agent-shell--make-tool-call-permission-text)
+                   (lambda (&rest _) ""))
+                  ((symbol-function 'agent-shell-make-tool-call-label)
+                   (lambda (&rest _) '((:status . "s") (:title . "t"))))
+                  ((symbol-function 'agent-shell--emit-event) #'ignore)
+                  ((symbol-function 'agent-shell--cancel-idle-timer) #'ignore)
+                  ((symbol-function 'agent-shell--start-idle-timer) #'ignore))
+      (cl-flet ((notify (update)
+                  (agent-shell--on-notification
+                   :state state
+                   :acp-notification `((method . "session/update")
+                                       (params (update . ,update)))))
+                (request (obj)
+                  (agent-shell--on-request :state state :acp-request obj)))
+        ;; The native plan update arrives first.
+        (notify '((sessionUpdate . "plan")
+                  (entries . [((status . "pending") (content . "Do Z"))])))
+        ;; The permission request to leave plan mode carries the same plan.
+        (request '((method . "session/request_permission") (id . 5)
+                   (params (options . [])
+                           (toolCall (toolCallId . "C") (title . "ExitPlanMode")
+                                     (kind . "other")
+                                     (rawInput (plan . "Do Z")))))))
+      (should (equal rendered-plan-block-ids '("plan"))))
+      (kill-buffer buffer))))
+
+(ert-deftest agent-shell--plan-repeated-in-a-later-restored-turn-renders-again-test ()
+  "A restored turn shows its plan even when an earlier turn showed the same.
+
+Live, each turn dedupes its plans on its own; a restore replays every
+turn under one `:request-count', which must not merge their plans."
+  (agent-shell-fakes-with-restored-shell
+      (:verbosity 'full
+       :updates
+       (seq-mapcat
+        (lambda (turn)
+          `(("s1" . ((sessionUpdate . "user_message_chunk")
+                     (content (type . "text") (text . ,(format "PROMPT%d" turn)))))
+            ("s1" . ((sessionUpdate . "tool_call")
+                     (toolCallId . ,(format "tc%d" turn))
+                     (title . "ExitPlanMode") (kind . "other") (status . "completed")
+                     (rawInput (plan . "Step one\nStep two"))))
+            ("s1" . ((sessionUpdate . "agent_message_chunk")
+                     (content (type . "text") (text . ,(format "ANSWER%d" turn)))))))
+        '(1 2)))
+    (should (string-match-p "ANSWER2" (buffer-string)))
+    (should (equal (how-many "Proposed plan" (point-min) (point-max)) 2))))
 
 (ert-deftest agent-shell--plan-permission-renders-after-markdown-shrinks-test ()
   "A Markdown plan above a live prompt must not hide its permission buttons."
@@ -11903,13 +13609,7 @@ Drives an ACP `session/update' notification through
 carries `agent-shell-thought-body', and that markdown rendered on top of
 such a body layers its own faces ahead of the base one."
   (let ((agent-shell--stream-render-interval nil)
-        (state (list (cons :chunked-group-count 0)
-                     (cons :activity-group-count 0)
-                     ;; Pre-set so the new-thought branches (transcript
-                     ;; header, group relabel) are skipped; the test only
-                     ;; exercises content rendering.
-                     (cons :last-entry-type "agent_thought_chunk")
-                     (cons :last-activity-time nil)))
+        (state (agent-shell--make-state))
         (rendered nil))
     (cl-letf (((symbol-function 'agent-shell--active-requests-p)
                (lambda (_state) t))
@@ -11918,7 +13618,9 @@ such a body layers its own faces ahead of the base one."
               ((symbol-function 'agent-shell--emit-event)
                #'ignore)
               ((symbol-function 'agent-shell--update-fragment)
-               (lambda (&rest args) (setq rendered (plist-get args :body)))))
+               (lambda (&rest args)
+                 (when (plist-get args :body)
+                   (setq rendered (plist-get args :body))))))
       (agent-shell--on-notification
        :state state
        :acp-notification '((method . "session/update")
@@ -11942,6 +13644,49 @@ such a body layers its own faces ahead of the base one."
                        (get-text-property 6 'face markdown)))
         (should (equal '(agent-shell-markdown-inline-code agent-shell-thought-body)
                        (get-text-property 11 'face markdown)))))))
+
+;; A thought streams in many small chunks, and each render reflows its
+;; whole body; batching them is what keeps a long thought cheap.
+(ert-deftest agent-shell--on-notification-thought-chunks-batch-test ()
+  "Render a thought's first chunk at once and batch its continuations."
+  (with-temp-buffer
+    (let ((agent-shell--stream-render-interval 30)
+          (state (agent-shell--make-state :buffer (current-buffer)))
+          (rendered nil))
+      (cl-letf (((symbol-function 'agent-shell--active-requests-p)
+                 (lambda (_state) t))
+                ((symbol-function 'agent-shell--append-transcript) #'ignore)
+                ((symbol-function 'agent-shell--emit-event) #'ignore)
+                ((symbol-function 'agent-shell--refresh-activity-group-header) #'ignore)
+                ((symbol-function 'agent-shell--sync-activity-group-fold) #'ignore)
+                ((symbol-function 'agent-shell--update-fragment)
+                 (lambda (&rest args)
+                   (when (plist-get args :body)
+                     (push args rendered)))))
+        (dolist (text '("one " "two " "three"))
+          (agent-shell--on-notification
+           :state state
+           :acp-notification `((method . "session/update")
+                               (params
+                                (update
+                                 (sessionUpdate . "agent_thought_chunk")
+                                 (content (type . "text") (text . ,text)))))))
+        ;; The first chunk opens the thought (and its group) right away.
+        (should (= (length rendered) 1))
+        (should (equal (substring-no-properties (plist-get (car rendered) :body)) "one "))
+        (should-not (plist-get (car rendered) :append))
+        (agent-shell--flush-stream-render state)
+        (should (= (length rendered) 2))
+        (let ((batch (car rendered))
+              (first (cadr rendered)))
+          (should (equal (substring-no-properties (plist-get batch :body)) "two three"))
+          (should (eq 'agent-shell-thought-body
+                      (get-text-property 0 'font-lock-face (plist-get batch :body))))
+          (should (plist-get batch :append))
+          (should-not (plist-get batch :create-new))
+          (should-not (plist-get batch :navigation))
+          (dolist (key '(:block-id :group-id :label-left :expanded :above-last-prompt))
+            (should (equal (plist-get batch key) (plist-get first key)))))))))
 
 (ert-deftest agent-shell--adapt-notification-test ()
   "Test `agent-shell--adapt-notification'."
@@ -14288,12 +16033,16 @@ command would otherwise flash as a block before the description lands."
   (let ((state `((:tool-calls . (("t1" . ((:kind . "execute")
                                           (:status . "pending")
                                           (:title . ,(make-string 200 ?x)))))))))
-    (cl-letf (((symbol-function 'window-body-width) (lambda (&rest _) 60)))
-      (let ((label (agent-shell-make-tool-call-label state "t1")))
-        (should (string-suffix-p "…" (map-elt label :title)))
-        (should (<= (+ (string-width (map-elt label :title))
-                       (string-width (map-elt label :status)))
-                    60))))
+    (save-window-excursion
+      (with-temp-buffer
+        (set-window-buffer (selected-window) (current-buffer))
+        (cl-letf (((symbol-function 'window-body-width) (lambda (&rest _) 60)))
+          (let ((label (agent-shell-make-tool-call-label
+                        (cons (cons :buffer (current-buffer)) state) "t1")))
+            (should (string-suffix-p "…" (map-elt label :title)))
+            (should (<= (+ (string-width (map-elt label :title))
+                           (string-width (map-elt label :status)))
+                        60))))))
     ;; The description replaces the stand-in untouched once it arrives.
     (should (equal "Build it"
                    (substring-no-properties
@@ -14304,6 +16053,30 @@ command would otherwise flash as a block before the description lands."
                                                          (:description . "Build it"))))))
                               "t1")
                              :title))))))
+
+(ert-deftest agent-shell-make-tool-call-label-zero-fringes-fits-line-test ()
+  "A grouped command stays on one visual line without fringes."
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (visual-line-mode 1)
+      (set-window-fringes (selected-window) 0 0)
+      (let* ((inhibit-read-only t)
+             (state `((:buffer . ,(current-buffer))
+                      (:tool-calls . (("t1" . ((:kind . "execute")
+                                              (:status . "completed")
+                                              (:title . ,(mapconcat
+                                                          (lambda (_) "git status --short &&")
+                                                          (number-sequence 1 100) " "))))))))
+             (label (agent-shell-make-tool-call-label state "t1")))
+        (agent-shell-ui--insert-fragment
+         `((:label-left . ,(concat (map-elt label :status) " " (map-elt label :title)))
+           (:body . "command output")
+           (:group-indent . "  "))
+         "command" nil)
+        (goto-char (point-min))
+        (should (string-suffix-p "…" (map-elt label :title)))
+        (should (= 1 (count-screen-lines (point-min) (line-end-position))))))))
 
 (ert-deftest agent-shell--fit-to-window-line-undisplayed-on-split-frame-test ()
   "A buffer shown in no window is measured against a live window.
@@ -14318,6 +16091,76 @@ body to measure."
       (should (equal "cd /tmp"
                      (agent-shell--fit-to-window-line
                       :text "cd /tmp" :buffer (current-buffer)))))))
+
+(ert-deftest agent-shell--fit-to-window-line-viewport-shown-test ()
+  "A shell buffer shown in no window is measured where its text is read.
+
+With a viewport taking over the display, the shell has no window of its
+own.  Measuring some unrelated window on the frame -- a narrow side
+window, say -- truncated a command to a fraction of the width its
+viewport page shows it at, and the text is rendered once, so the cut
+was permanent."
+  (save-window-excursion
+    (delete-other-windows)
+    (let* ((shell (generate-new-buffer " *agent-shell-fit-shell*"))
+           (viewport (get-buffer-create
+                      (concat (buffer-name shell) agent-shell-viewport--suffix)))
+           (text (make-string 80 ?x)))
+      (unwind-protect
+          (progn
+            ;; The viewport holds the display; the shell has no window.
+            (set-window-buffer (selected-window) viewport)
+            (let ((side (split-window-right)))
+              (set-window-buffer side (generate-new-buffer " *agent-shell-side*"))
+              (should-not (get-buffer-window shell t))
+              ;; SIDE stands in for the narrow window `frame-first-window'
+              ;; can land on.  Widths are stubbed so the test does not
+              ;; depend on the size of the frame it runs in.
+              (cl-letf (((symbol-function 'frame-first-window)
+                         (lambda (&optional _frame) side))
+                        ((symbol-function 'window-body-width)
+                         (lambda (&optional window _pixelwise)
+                           (if (eq window side) 20 200))))
+                (should (equal text
+                               (agent-shell--fit-to-window-line
+                                :text text :buffer shell))))
+              (kill-buffer (window-buffer side))))
+        (kill-buffer viewport)
+        (kill-buffer shell)))))
+
+(ert-deftest agent-shell--fit-to-window-line-hidden-uses-last-width-test ()
+  "A shell hidden along with its viewport is measured at its last width.
+
+With both off screen -- say, in another workspace -- the selected window
+is unrelated to where the text will be read.  Measuring by it cut
+commands to the width of whatever window happened to be selected, often
+a full-frame one far wider than the viewport page."
+  (save-window-excursion
+    (delete-other-windows)
+    (let* ((shell (generate-new-buffer " *agent-shell-fit-shell*"))
+           (viewport (get-buffer-create
+                      (concat (buffer-name shell) agent-shell-viewport--suffix)))
+           (other (generate-new-buffer " *agent-shell-other*"))
+           (text (make-string 80 ?x)))
+      (unwind-protect
+          (cl-letf (((symbol-function 'window-body-width)
+                     (lambda (&optional window _pixelwise)
+                       (if (eq (window-buffer window) viewport) 40 200))))
+            ;; Rendered once while the viewport is shown: 40 columns.
+            (set-window-buffer (selected-window) viewport)
+            (should (= 40 (string-width
+                           (agent-shell--fit-to-window-line
+                            :text text :buffer shell))))
+            ;; Both hidden; the selected window is 200 wide.
+            (set-window-buffer (selected-window) other)
+            (should-not (get-buffer-window shell t))
+            (should-not (get-buffer-window viewport t))
+            (should (= 40 (string-width
+                           (agent-shell--fit-to-window-line
+                            :text text :buffer shell)))))
+        (kill-buffer other)
+        (kill-buffer viewport)
+        (kill-buffer shell)))))
 
 (ert-deftest agent-shell-make-tool-call-label-prefix-description-test ()
   "A title and description where one extends the other render once.
@@ -15101,7 +16944,7 @@ fragment) and `interrupted' (the running turn cancelled)."
   (should (equal (agent-shell-tests--steer-outcome :outcome "promptRequired" :busy t)
                  '(reported interrupted))))
 
-(cl-defun agent-shell-tests--render-steered-prompt (prompt &key idle draft)
+(cl-defun agent-shell-tests--render-steered-prompt (prompt &key idle draft interrupts-run)
   "Render PROMPT into a bare shell buffer mid-turn.
 
 IDLE renders as though the turn ended while the steer was in flight.  A
@@ -15114,9 +16957,16 @@ persistent prompt regardless of which way the default points.
 DRAFT is typed at that prompt first, standing for a prompt the user is
 part way through composing when the steer lands.
 
+INTERRUPTS-RUN records a tool call before rendering PROMPT, establishing
+the per-session activity-group record `agent-shell--activity-group-id'
+consults, so the returned `:group-ids' show whether the steer broke the
+activity run a tool call after it would otherwise share.
+
 Returns an alist of the resulting buffer text, the `:last-entry-type'
-left behind, the `:events' the render emitted, and `:point-at-end',
-non-nil when point came back to where the draft was being typed."
+left behind, the `:events' the render emitted, `:point-at-end',
+non-nil when point came back to where the draft was being typed, and
+`:group-ids', a (BEFORE AFTER) pair of activity-group ids when
+INTERRUPTS-RUN is non-nil."
   (let* ((agent-shell-persistent-prompt-enabled t)
          (buffer (generate-new-buffer " *agent-shell-steer-render-test*"))
          (fake-process (start-process "fake-agent" buffer "cat")))
@@ -15154,7 +17004,11 @@ non-nil when point came back to where the draft was being typed."
               (when draft
                 (goto-char (point-max))
                 (insert draft))
-              (let ((events nil))
+              (let ((events nil)
+                    (group-before (when interrupts-run
+                                    (agent-shell--activity-group-id state "before"))))
+                (when interrupts-run
+                  (agent-shell--activity-group-note-entry-type state "tool_call"))
                 (agent-shell-subscribe-to
                  :shell-buffer (current-buffer)
                  :on-event (lambda (event) (push event events)))
@@ -15162,10 +17016,29 @@ non-nil when point came back to where the draft was being typed."
                 (list (cons :text (buffer-substring (point-min) (point-max)))
                       (cons :last-entry-type (map-elt state :last-entry-type))
                       (cons :point-at-end (= (point) (point-max)))
-                      (cons :events (nreverse events)))))))
+                      (cons :events (nreverse events))
+                      (cons :group-ids (when interrupts-run
+                                         (list group-before
+                                               (agent-shell--activity-group-id state "after")))))))))
       (when (process-live-p fake-process)
         (delete-process fake-process))
       (kill-buffer buffer))))
+
+(ert-deftest agent-shell-experimental--render-steered-prompt-breaks-activity-run-test ()
+  "A steer must not let a tool call after it rejoin the interrupted group.
+
+`agent-shell--activity-group-session-entry-type' prefers a per-session
+record's `:last-entry-type' over the shared field once a tool call has
+created one (native subagents keep their own run separate from the
+root's).  Recording the steer has to go through
+`agent-shell--activity-group-note-entry-type', which writes both, or a
+tool call already tracked in the per-session record keeps the
+interrupted run open and a later tool call rejoins its group instead of
+starting a fresh one under the steer."
+  (let ((group-ids (map-elt (agent-shell-tests--render-steered-prompt
+                             "just the filenames" :interrupts-run t)
+                            :group-ids)))
+    (should-not (equal (car group-ids) (cadr group-ids)))))
 
 (ert-deftest agent-shell-experimental--render-steered-prompt-test ()
   "Test a steered prompt renders as a closed user prompt.
@@ -16237,6 +18110,146 @@ prompt, would then send as a steer."
                  (lambda (&rest _) (nth 1 case))))
         (should (equal (agent-shell-viewport--compose-disposition-label nil)
                        (nth 2 case)))))))
+
+(cl-defun agent-shell-tests--stream-message-chunks (&key message-id (chunks '("I" " found" " it"))
+                                                        updates)
+  "Stream CHUNKS as agent message chunks into a real shell buffer.
+
+MESSAGE-ID is the ACP `messageId' carried by every chunk, or nil for an
+agent that omits it.  UPDATES are further `session/update' payloads sent
+after the chunks.  Renders through `agent-shell--update-fragment' for
+real, over output comint has already marked read-only.
+
+Returns the number of transcript headers written, the `:last-entry-type'
+left behind and the shell's text."
+  (let* ((buffer (generate-new-buffer " *agent-shell-chunk-stream-test*"))
+         (process (start-process "fake-agent" buffer "cat"))
+         (file (make-temp-file "agent-shell-transcript" nil ".md")))
+    (set-process-query-on-exit-flag process nil)
+    ;; The default sentinel reports the exit into read-only comint output,
+    ;; and a failing sentinel aborts the whole ERT batch.
+    (set-process-sentinel process #'ignore)
+    (unwind-protect
+        (with-current-buffer buffer
+          (comint-mode)
+          (setq-local major-mode 'agent-shell-mode)
+          (setq-local comint-prompt-regexp "^Claude> ")
+          (setq-local agent-shell--transcript-file file)
+          (setq-local agent-shell--state
+                      (list (cons :buffer (current-buffer))
+                            (cons :last-entry-type nil)
+                            (cons :last-agent-message-ids nil)
+                            (cons :chunked-group-count 0)
+                            (cons :activity-group-count 0)
+                            (cons :activity-group-latest-id nil)
+                            (cons :activity-thoughts nil)
+                            (cons :expanded-activity-group nil)
+                            (cons :request-count 0)
+                            (cons :active-requests t)
+                            (cons :pending-restore nil)
+                            (cons :last-activity-time nil)
+                            (cons :agent-config '((:shell-prompt . "Claude> ")))))
+          (cl-letf (((symbol-function 'shell-maker--process) (lambda () process))
+                    ((symbol-function 'shell-maker-busy) (lambda (&rest _) t)))
+            ;; A turn in progress: the prompt comint already marked
+            ;; read-only, closed, with the answer about to stream under it.
+            (shell-maker--output-filter process "Claude> ")
+            (let ((inhibit-read-only t))
+              (goto-char (point-max))
+              (insert "hi<shell-maker-end-of-prompt>\n"))
+            (dolist (chunk chunks)
+              (agent-shell--on-notification
+               :state agent-shell--state
+               :acp-notification
+               `((method . "session/update")
+                 (params (update (sessionUpdate . "agent_message_chunk")
+                                 ,@(when message-id `((messageId . ,message-id)))
+                                 (content (type . "text") (text . ,chunk)))))))
+            (dolist (update updates)
+              (agent-shell--on-notification
+               :state agent-shell--state
+               :acp-notification `((method . "session/update")
+                                   (params (update ,@update))))))
+          (list (cons :headers (with-temp-buffer
+                                 (insert-file-contents file)
+                                 (count-matches "^## Agent" (point-min) (point-max))))
+                (cons :last-entry-type (map-elt agent-shell--state :last-entry-type))
+                (cons :text (buffer-substring-no-properties (point-min) (point-max)))))
+      (when (process-live-p process)
+        (delete-process process))
+      (kill-buffer buffer)
+      (delete-file file))))
+
+(ert-deftest agent-shell-message-chunks-with-a-message-id-stay-one-message-test ()
+  "Consecutive chunks of one agent message form one message, not one each.
+
+Streams through the real renderer rather than a stub, because the way
+this breaks is in the renderer: rendered output carries `read-only t', so
+stamping the ACP `messageId' on it without `inhibit-read-only' signals
+`text-read-only'.  That aborts the whole notification before
+`:last-agent-message-ids' and `:last-entry-type' advance, and every
+following chunk then reads as a fresh message -- a \"## Agent\" header per
+token in the transcript, one rendered message per token in the shell."
+  (let ((streamed (agent-shell-tests--stream-message-chunks :message-id "msg-1")))
+    (should (equal (map-elt streamed :headers) 1))
+    (should (equal (map-elt streamed :last-entry-type) "agent_message_chunk")))
+  ;; An agent that omits `messageId' never took the failing path, and must
+  ;; keep coalescing on the `:last-entry-type' heuristic.
+  (let ((streamed (agent-shell-tests--stream-message-chunks :message-id nil)))
+    (should (equal (map-elt streamed :headers) 1))
+    (should (equal (map-elt streamed :last-entry-type) "agent_message_chunk"))))
+
+(ert-deftest agent-shell-message-ending-in-list-item-renders-when-superseded-test ()
+  "A message's last list item renders once the agent moves on mid-turn.
+
+Streaming holds back a list item on the last line until its newline
+arrives.  A message ending in one never gets that newline, and the turn
+may run on well past it (thinking, tool calls, further messages), so
+waiting for the turn's end leaves the item raw meanwhile.  Holds
+whether chunks render as they arrive or in batches."
+  (let ((agent-shell-markdown-list-bullets '("•")))
+    (dolist (interval '(nil 60))
+      (dolist (next `(((sessionUpdate . "agent_thought_chunk")
+                       (content (type . "text") (text . "Hmm")))
+                      ((sessionUpdate . "agent_message_chunk")
+                       (messageId . "msg-2")
+                       (content (type . "text") (text . "Next")))))
+        (let* ((agent-shell--stream-render-interval interval)
+               (text (map-elt (agent-shell-tests--stream-message-chunks
+                               :message-id "msg-1"
+                               :chunks '("Two things:\n\n- One\n- Tw" "o")
+                               :updates (list next))
+                              :text)))
+          (should (string-match-p "^ *• Two$" text))
+          (should-not (string-match-p "^- Two" text)))))))
+
+(ert-deftest agent-shell-message-ending-in-list-item-renders-in-viewport-when-superseded-test ()
+  "The viewport's copy of a superseded message renders its last list item too.
+
+Streaming mirrors the message into the viewport, which holds back the
+same trailing item as the shell."
+  (let ((agent-shell-markdown-list-bullets '("•"))
+        (agent-shell--stream-render-interval nil)
+        (viewport-buffer (generate-new-buffer " *agent-shell-test-viewport*")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell-viewport--buffer)
+                   (lambda (&rest _) viewport-buffer))
+                  ((symbol-function 'agent-shell-viewport--showing-latest-p)
+                   (lambda (&rest _) t))
+                  ((symbol-function 'agent-shell--latest-page-namespace-p)
+                   (lambda (&rest _) t)))
+          (with-current-buffer viewport-buffer
+            (agent-shell-viewport-view-mode))
+          (agent-shell-tests--stream-message-chunks
+           :message-id "msg-1"
+           :chunks '("Two things:\n\n- One\n- Two")
+           :updates '(((sessionUpdate . "agent_thought_chunk")
+                       (content (type . "text") (text . "Hmm")))))
+          (let ((text (with-current-buffer viewport-buffer
+                        (buffer-substring-no-properties (point-min) (point-max)))))
+            (should (string-match-p "^ *• Two$" text))
+            (should-not (string-match-p "^- Two" text))))
+      (kill-buffer viewport-buffer))))
 
 (ert-deftest agent-shell-next-item-walks-into-and-out-of-a-table ()
   "Next item enters a table at its first cell, walks it, then moves on."
@@ -17602,6 +19615,21 @@ with the next block's."
             (should-not (string-match-p "\n\\'" (agent-shell-tests--visible-text)))))
       (delete-file image-file))))
 
+(ert-deftest agent-shell-ui--trailing-whitespace-invisible-spares-button-test ()
+  "A button ending a body keeps its padding visible.
+The padding carries the button's box, so hiding it drops the box's
+right edge, as with the action buttons ending the pending-prompts body.
+Plain whitespace after the button is still hidden."
+  (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _d) t)))
+    (with-temp-buffer
+      (insert "  "
+              (agent-shell--make-button :text "Remove (d)" :kind 'prompt-queue
+                                        :action #'ignore)
+              "\n\n")
+      (agent-shell-ui--apply-trailing-whitespace-invisible (point-min) (point-max))
+      (should (equal (agent-shell-tests--visible-text)
+                     "   Remove (d) ")))))
+
 (defun agent-shell-tests--visible-text ()
   "Return the current buffer's text with `invisible' chars removed."
   (let ((pos (point-min))
@@ -17652,6 +19680,200 @@ when the member is collapsed, joining both headers on one line."
       (agent-shell-ui--toggle-fragment-at-point))
     (should (string-match-p "first command\n"
                             (agent-shell-tests--visible-text)))))
+
+;;; Session index: rename, archive, unarchive
+
+(ert-deftest agent-shell--make-session-index-requests-test ()
+  "The sessionIndex request builders produce the exact method and params."
+  (should (equal (agent-shell--make-session-archive-request :session-id "s1")
+                 '((:method . "_session/archive")
+                   (:params . ((sessionId . "s1"))))))
+  (should (equal (agent-shell--make-session-unarchive-request :session-id "s1")
+                 '((:method . "_session/unarchive")
+                   (:params . ((sessionId . "s1"))))))
+  (should-error (agent-shell--make-session-archive-request)))
+
+(defun agent-shell-tests--session-index-call (supported body)
+  "Call BODY in an agent shell buffer, with sessionIndex when SUPPORTED.
+BODY gets a function returning the requests sent so far, oldest first,
+each as the plist `agent-shell--send-request' received.  Nothing is
+answered; tests call `:on-success' or `:on-failure' themselves."
+  (with-temp-buffer
+    (setq major-mode 'agent-shell-mode)
+    (setq-local agent-shell--state (agent-shell--make-state :buffer (current-buffer)))
+    (map-put! (map-elt agent-shell--state :session) :id "s1")
+    (map-put! (map-elt agent-shell--state :session) :title "Old title")
+    ;; Owned by the capability work; set it the way a real state will hold it.
+    (setf (map-elt agent-shell--state :supports-session-index) supported)
+    (let ((sent nil))
+      (cl-letf (((symbol-function 'agent-shell--send-request)
+                 (lambda (&rest args) (push args sent)))
+                ((symbol-function 'agent-shell--update-header-and-mode-line)
+                 #'ignore))
+        (funcall body (lambda () (reverse sent)))))))
+
+(ert-deftest agent-shell-session-index-commands-need-capability-test ()
+  "Archive and unarchive refuse when the agent lacks sessionIndex."
+  (agent-shell-tests--session-index-call
+   nil
+   (lambda (sent)
+     (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+       (should-error (agent-shell-archive-session) :type 'user-error)
+       (should-error (agent-shell-unarchive-session) :type 'user-error))
+     (should-not (funcall sent)))))
+
+(ert-deftest agent-shell-archive-session-closes-on-success-test ()
+  "Archiving confirms, sends `_session/archive', and closes the shell on success."
+  (agent-shell-tests--session-index-call
+   t
+   (lambda (sent)
+     (let ((asked nil))
+       (cl-letf (((symbol-function 'yes-or-no-p)
+                  (lambda (prompt) (setq asked prompt) t)))
+         (agent-shell-archive-session))
+       (should (string-match-p "stop" asked)))
+     (let ((call (car (funcall sent))))
+       (should (equal (plist-get call :request)
+                      '((:method . "_session/archive")
+                        (:params . ((sessionId . "s1"))))))
+       (should-not (map-elt agent-shell--state :session-archived))
+       (funcall (plist-get call :on-success) nil))
+     (should (eq (map-elt agent-shell--state :session-archived) t)))))
+
+(ert-deftest agent-shell-archive-session-stays-open-on-error-or-decline-test ()
+  "A declined or failed archive leaves the shell open."
+  (agent-shell-tests--session-index-call
+   t
+   (lambda (sent)
+     (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_) nil)))
+       (agent-shell-archive-session))
+     (should-not (funcall sent))
+     (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_) t))
+               ((symbol-function 'message) #'ignore))
+       (agent-shell-archive-session)
+       (funcall (plist-get (car (funcall sent)) :on-failure)
+                '((code . -32002) (message . "Session not found")) nil))
+     (should-not (map-elt agent-shell--state :session-archived)))))
+
+(ert-deftest agent-shell-unarchive-session-clears-closed-state-test ()
+  "Unarchiving sends `_session/unarchive', clears the flag and offers a reload."
+  (agent-shell-tests--session-index-call
+   t
+   (lambda (sent)
+     (setf (map-elt agent-shell--state :session-archived) t)
+     (agent-shell-unarchive-session)
+     (let ((call (car (funcall sent)))
+           (reloaded nil))
+       (should (equal (plist-get call :request)
+                      '((:method . "_session/unarchive")
+                        (:params . ((sessionId . "s1"))))))
+       (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) t))
+                 ((symbol-function 'agent-shell-reload)
+                  (lambda () (setq reloaded t))))
+         (funcall (plist-get call :on-success) nil))
+       (should-not (map-elt agent-shell--state :session-archived))
+       (should reloaded)))))
+
+(ert-deftest agent-shell-session-index-commands-from-viewport-test ()
+  "Archive and unarchive act on a viewport buffer's shell."
+  (agent-shell-tests--session-index-call
+   t
+   (lambda (sent)
+     (let ((shell-buffer (current-buffer)))
+       (with-temp-buffer
+         (setq-local major-mode 'agent-shell-viewport-view-mode)
+         (cl-letf (((symbol-function 'agent-shell--current-shell)
+                    (lambda () shell-buffer))
+                   ((symbol-function 'yes-or-no-p) (lambda (_) t)))
+           (agent-shell-archive-session)
+           (agent-shell-unarchive-session)))
+       (should (equal (mapcar (lambda (call)
+                                (map-elt (plist-get call :request) :method))
+                              (funcall sent))
+                      '("_session/archive" "_session/unarchive")))
+       (funcall (plist-get (nth 0 (funcall sent)) :on-success) nil)
+       (should (eq (map-elt (buffer-local-value 'agent-shell--state shell-buffer)
+                            :session-archived)
+                   t))))))
+
+(defun agent-shell-tests--session-info-archived (state update)
+  "Drive a `session_info_update' carrying UPDATE through STATE."
+  (cl-letf (((symbol-function 'agent-shell--update-header-and-mode-line) #'ignore)
+            ((symbol-function 'agent-shell--emit-event) #'ignore)
+            ((symbol-function 'agent-shell--update-transcript-title) #'ignore))
+    (with-current-buffer (map-elt state :buffer)
+      (agent-shell--on-notification
+       :state state
+       :acp-notification
+       `((method . "session/update")
+         (params (update (sessionUpdate . "session_info_update") ,@update)))))))
+
+(ert-deftest agent-shell--on-notification-session-info-archived-test ()
+  "`_meta.jetbrains.air.archived' sets and clears the closed state.
+
+acp.el decodes JSON false as nil, so a present-but-false flag clears
+the state, while an update without the flag leaves it alone."
+  (with-temp-buffer
+    (let* ((state (list (cons :buffer (current-buffer))
+                        (cons :session (list (cons :id "s1") (cons :title "Kept")))
+                        (cons :last-entry-type nil)
+                        (cons :last-activity-time nil)))
+           (agent-shell--state state))
+      (agent-shell-tests--session-info-archived
+       state '((_meta (jetbrains (air (archived . t))))))
+      (should (eq (map-elt state :session-archived) t))
+      (should (equal (map-nested-elt state '(:session :title)) "Kept"))
+      (agent-shell-tests--session-info-archived state '((title . "Retitled")))
+      (should (eq (map-elt state :session-archived) t))
+      (agent-shell-tests--session-info-archived
+       state '((_meta (jetbrains (air (archived . nil))))))
+      (should (assq :session-archived state))
+      (should-not (map-elt state :session-archived)))))
+
+(ert-deftest agent-shell-submit-refuses-archived-session-test ()
+  "Submitting in an archived shell errors instead of sending a prompt."
+  (should (equal
+           (agent-shell-tests--with-persistent-prompt-shell
+            (lambda ()
+              (insert "hello")
+              (setf (map-elt agent-shell--state :session-archived) t)
+              (let ((submitted nil))
+                (cl-letf (((symbol-function 'shell-maker-submit)
+                           (lambda (&rest _) (setq submitted t))))
+                  (list :signalled (condition-case err
+                                       (progn (agent-shell-submit) nil)
+                                     (user-error
+                                      (and (string-match-p "unarchive"
+                                                           (cadr err))
+                                           t)))
+                        :inserted (condition-case _
+                                      (progn (agent-shell--insert-to-shell-buffer
+                                              :text "queued" :submit t :no-focus t)
+                                             nil)
+                                    (user-error t))
+                        :submitted submitted))))
+            :busy nil)
+           '(:signalled t :inserted t :submitted nil))))
+
+(ert-deftest agent-shell--prompt-queue-process-next-keeps-prompts-when-archived-test ()
+  "An archived shell refuses to drain, and keeps its queue and draft.
+
+The refusal used to come from the submit, after the prompts had left the
+queue and the draft had left the prompt, so both were lost."
+  (should (equal
+           (agent-shell-tests--with-persistent-prompt-shell
+            (lambda ()
+              (insert "draft")
+              (setf (map-elt agent-shell--state :pending-prompts) (list "a"))
+              (setf (map-elt agent-shell--state :session-archived) t)
+              (let ((agent-shell-persistent-prompt-enabled t))
+                (list :signalled (condition-case _
+                                     (progn (agent-shell--prompt-queue-process-next) nil)
+                                   (user-error t))
+                      :pending (map-elt agent-shell--state :pending-prompts)
+                      :draft (string-suffix-p "draft" (buffer-string)))))
+            :busy nil)
+           '(:signalled t :pending ("a") :draft t))))
 
 (provide 'agent-shell-tests)
 ;;; agent-shell-tests.el ends here
