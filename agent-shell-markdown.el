@@ -2585,14 +2585,18 @@ hasn't grown its closing `|' yet.")
       line-end)
   "Regexp matching a table separator row (e.g. `|---|---|').")
 
-(defconst agent-shell-markdown--list-item-line-regexp
+(defconst agent-shell-markdown--list-item-regexp
   (rx bol
       (group (zero-or-more (any " \t")))
       (group (or (any "-*+")
                  (seq (one-or-more digit) (any ".)"))))
       (group (one-or-more (any " \t")))
-      (zero-or-more (not (any "\n")))
-      "\n")
+      (zero-or-more (not (any "\n"))))
+  "Match a list item up to, but excluding, its newline.
+Groups 1, 2 and 3 capture indentation, marker and following gap.")
+
+(defconst agent-shell-markdown--list-item-line-regexp
+  (concat agent-shell-markdown--list-item-regexp "\n")
   "Regexp matching a complete markdown list-item line (trailing `\\n').
 Group 1 is the leading indent, group 2 the marker (`-'/`*'/`+' or
 `N.'/`N)'), group 3 the gap before the content.  The required gap
@@ -2600,13 +2604,7 @@ after the marker keeps `---' (a divider) and `*emphasis*' from
 matching.")
 
 (defconst agent-shell-markdown--list-item-last-line-regexp
-  (rx bol
-      (group (zero-or-more (any " \t")))
-      (group (or (any "-*+")
-                 (seq (one-or-more digit) (any ".)"))))
-      (group (one-or-more (any " \t")))
-      (zero-or-more (not (any "\n")))
-      eos)
+  (concat agent-shell-markdown--list-item-regexp (rx eos))
   "Regexp matching a list-item line anchored at the accessible buffer end.
 Like `agent-shell-markdown--list-item-line-regexp' but ending at `eos'
 instead of a trailing `\\n', with the same groups.  Used for a list item
@@ -2712,6 +2710,13 @@ followed by \"• \", which is 60 with the default 4-space prefix and a
        '(line-prefix nil wrap-prefix nil invisible nil))
       (car (buffer-text-pixel-size nil nil t)))))
 
+(defun agent-shell-markdown--list-checkbox (content-start)
+  "Return the checkbox character as a string at CONTENT-START, or nil."
+  (save-excursion
+    (goto-char content-start)
+    (when (looking-at "\\[\\([ xX]\\)\\]\\(?:[ \t]\\|$\\)")
+      (match-string-no-properties 1))))
+
 (cl-defun agent-shell-markdown--render-list-line
     (&key line-start line-end indent-width marker-start marker-end
           content-start)
@@ -2739,10 +2744,7 @@ reconstructing to `- [x] Done'."
                    "\\`[0-9]"
                    (buffer-substring-no-properties marker-start marker-end)))
          (checkbox (unless ordered
-                     (save-excursion
-                       (goto-char content-start)
-                       (when (looking-at "\\[\\([ xX]\\)\\]\\(?:[ \t]\\|$\\)")
-                         (match-string 1)))))
+                     (agent-shell-markdown--list-checkbox content-start)))
          ;; The marker rewrite shifts everything after it; a marker keeps
          ;; the line's end (and its trailing newline) locatable.
          (end (copy-marker line-end))

@@ -446,6 +446,18 @@ instead of offering the suggestion that arrives after the turn."
     (agent-shell--set-prompt-suggestion state nil)
     (should-not (agent-shell-prompt-suggestion-tests--ghost))))
 
+(ert-deftest agent-shell-prompt-suggestion-viewport-ghost-with-markdown-reveal-test ()
+  "The gray text still shows and hides with the markdown preview on."
+  (let ((agent-shell-viewport-compose-markdown-reveal t))
+    (agent-shell-prompt-suggestion-tests--with-viewport
+      (should agent-shell-markdown-reveal-mode)
+      (agent-shell--set-prompt-suggestion state "Run the tests")
+      (should (equal (agent-shell-prompt-suggestion-tests--ghost) "Run the tests"))
+      (insert "**x**")
+      (should-not (agent-shell-prompt-suggestion-tests--ghost))
+      (delete-region (point-min) (point-max))
+      (should (equal (agent-shell-prompt-suggestion-tests--ghost) "Run the tests")))))
+
 (ert-deftest agent-shell-prompt-suggestion-viewport-ghost-below-spacer-test ()
   "With a text header, the gray text sits after the spacer's newline, beside point.
 Drawn before it, the gray text would show a line above the cursor."
