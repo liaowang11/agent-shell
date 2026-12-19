@@ -382,6 +382,11 @@ CONTEXT keys:
                   delimiters that fall inside a verbatim span (e.g. a
                   literal `\\(x\\)' the agent meant as code, not math).
 
+  :complete       Non-nil when nothing will be appended to the region
+                  (the turn ended, or a whole string is converted), so
+                  a renderer should not hold a :watermark for a
+                  construct that can no longer close.
+
 Each function returns an alist (nil for no-op).  Recognised keys:
 
   :watermark  Buffer position the streaming frontier must not pass,
@@ -511,7 +516,8 @@ block is left as literal text."
         ;; Build the render context (fenced-block descriptors + inline
         ;; `code' ranges) once, via the same function any external code
         ;; renders a static region through, so the two cannot drift.
-        (setq context (agent-shell-markdown-context))
+        (setq context (append (agent-shell-markdown-context)
+                              (list (cons :complete (and (or complete force) t)))))
         (setq source-blocks (map-elt context :source-blocks))
         ;; Inline `code' spans, computed before the renderers run so an
         ;; external renderer can skip verbatim spans the same way it skips
@@ -2669,6 +2675,9 @@ That is, its marker is rendered bold markup, as in a step written
 
 (defun agent-shell-markdown--replace-list-marker (start end glyph)
   "Replace buffer text [START, END) with GLYPH, faced as a list marker.
+A face GLYPH already carries (an icon's, say) takes precedence;
+`agent-shell-markdown-list-marker' only fills what it leaves
+unspecified.
 The replaced text's application-level properties (agent-shell block
 ids and `agent-shell-ui-state', `read-only', `field') are carried
 onto GLYPH so it stays part of the surrounding output block; a bare
@@ -2677,7 +2686,8 @@ glyph."
   (let ((carried (agent-shell-markdown--carry-properties start)))
     (delete-region start end)
     (goto-char start)
-    (insert (propertize glyph 'face 'agent-shell-markdown-list-marker))
+    (insert glyph)
+    (add-face-text-property start (point) 'agent-shell-markdown-list-marker t)
     (when carried
       (add-text-properties start (point) carried))))
 
@@ -4601,18 +4611,21 @@ lays out that one table over [1, 34)."
   (when tables
     (let ((inhibit-read-only t)
           (buffer-undo-list t)
-          (modified (buffer-modified-p)))
+          (modified (buffer-modified-p))
+          (watermarks (agent-shell-markdown--watermark-markers)))
       ;; Preserve point (`agent-shell-markdown--render-table' moves point
       ;; and can be triggered at arbitrary times).
-      (save-excursion
-        (dolist (table tables)
-          (agent-shell-markdown--render-table
-           (list (cons :source (map-elt table :source))
-                 (cons :start (marker-position (map-elt table :start)))
-                 (cons :end (marker-position (map-elt table :end)))))
-          (set-marker (map-elt table :start) nil)
-          (set-marker (map-elt table :end) nil)))
-      (restore-buffer-modified-p modified))))
+      (unwind-protect
+          (save-excursion
+            (dolist (table tables)
+              (agent-shell-markdown--render-table
+               (list (cons :source (map-elt table :source))
+                     (cons :start (marker-position (map-elt table :start)))
+                     (cons :end (marker-position (map-elt table :end)))))
+              (set-marker (map-elt table :start) nil)
+              (set-marker (map-elt table :end) nil)))
+        (agent-shell-markdown--restore-watermarks watermarks)
+        (restore-buffer-modified-p modified)))))
 
 (cl-defun agent-shell-markdown-rerender-table (&key position source)
   "Lay out the table at POSITION again, and return its markdown source.
@@ -4674,6 +4687,43 @@ For example, with a table rendered over [120, 168) from
           (cons :end (next-single-property-change
                       position 'agent-shell-markdown-table-source
                       nil (point-max))))))
+
+(defun agent-shell-markdown--watermark-markers ()
+  "Return each streaming watermark in the buffer as a pair of markers.
+
+Each element is (ANCHOR . FRONTIER): ANCHOR at the char carrying an
+`agent-shell-markdown-watermark' offset, FRONTIER at the position that
+offset points to.  The offset is relative to ANCHOR, so re-laying out a
+table between the two changes where it points.  Markers follow the
+edit instead, and `agent-shell-markdown--restore-watermarks' turns them
+back into offsets.  A frontier inside a re-rendered table collapses to
+the table's start, which only means re-scanning it."
+  (let ((pos (point-min))
+        (pairs nil))
+    (while (setq pos (text-property-not-all
+                      pos (point-max) 'agent-shell-markdown-watermark nil))
+      (let ((offset (get-text-property pos 'agent-shell-markdown-watermark)))
+        (when (integerp offset)
+          (push (cons (copy-marker pos)
+                      (copy-marker (min (point-max) (+ pos offset))))
+                pairs)))
+      (setq pos (next-single-property-change
+                 pos 'agent-shell-markdown-watermark nil (point-max))))
+    pairs))
+
+(defun agent-shell-markdown--restore-watermarks (pairs)
+  "Store each (ANCHOR . FRONTIER) in PAIRS back as a watermark offset.
+
+PAIRS is as returned by `agent-shell-markdown--watermark-markers'.  The
+markers are released afterwards."
+  (with-silent-modifications
+    (pcase-dolist (`(,anchor . ,frontier) pairs)
+      (when (< anchor (point-max))
+        (put-text-property anchor (1+ anchor)
+                           'agent-shell-markdown-watermark
+                           (max 0 (- frontier anchor))))
+      (set-marker anchor nil)
+      (set-marker frontier nil))))
 
 (defun agent-shell-markdown--displayed-window-width ()
   "Return the body pixel width of a window showing the current buffer, or nil.
@@ -4747,24 +4797,25 @@ the current width, so it is safe to call on display and on resize."
     (let ((inhibit-read-only t)
           (buffer-undo-list t)
           (modified (buffer-modified-p)))
-      (save-excursion
-        (goto-char (point-min))
-        (let (match)
-          (while (setq match (text-property-search-forward
-                              'agent-shell-markdown-image-width-ratio))
-            (let* ((beg (prop-match-beginning match))
-                   (ratio (get-text-property
-                           beg 'agent-shell-markdown-image-width-ratio)))
-              (when (or force
-                        (not (eql width (get-text-property
-                                         beg 'agent-shell-markdown-image-window-width))))
-                (agent-shell-markdown--resize-image
-                 beg (prop-match-end match)
-                 (if (numberp ratio)
-                     (round (* ratio width))
-                   (agent-shell-markdown--setting-max-width ratio))
-                 width))))))
-      (restore-buffer-modified-p modified))))
+      (unwind-protect
+          (save-excursion
+            (goto-char (point-min))
+            (let (match)
+              (while (setq match (text-property-search-forward
+                                  'agent-shell-markdown-image-width-ratio))
+                (let* ((beg (prop-match-beginning match))
+                       (ratio (get-text-property
+                               beg 'agent-shell-markdown-image-width-ratio)))
+                  (when (or force
+                            (not (eql width (get-text-property
+                                             beg 'agent-shell-markdown-image-window-width))))
+                    (agent-shell-markdown--resize-image
+                     beg (prop-match-end match)
+                     (if (numberp ratio)
+                         (round (* ratio width))
+                       (agent-shell-markdown--setting-max-width ratio))
+                     width))))))
+        (restore-buffer-modified-p modified)))))
 
 (defun agent-shell-markdown-image-scale-increase ()
   "Widen the image at point, or every image in the buffer, by one step.
