@@ -633,6 +633,61 @@ image-rendering path as `![alt](uri)'."
                            (content . ((type . "text") (text . "second"))))])))
            "first\n\nsecond"))
   (should (equal (agent-shell--tool-call-update-output-markdown nil) "")))
+(ert-deftest agent-shell--tool-call-content-text-test ()
+  "Test `agent-shell--tool-call-content-text'.
+
+Tool call CONTENT items wrap a content block under `content'.  Each block
+is rendered via `agent-shell--content-block-to-markdown' so image,
+resource_link, and embedded resource blocks render richly rather than
+being dropped when they carry no `text'."
+  ;; A wrapped text block -> its text.
+  (should (equal (agent-shell--tool-call-content-text
+                  [((type . "content")
+                    (content . ((type . "text") (text . "hello"))))])
+                 "hello"))
+
+  ;; A wrapped image block -> a markdown image, not a silent drop.
+  (should (equal (agent-shell--tool-call-content-text
+                  [((type . "content")
+                    (content . ((type . "image")
+                                (mimeType . "image/png")
+                                (uri . "file:///tmp/shot.png"))))])
+                 "\n\n![image](file:///tmp/shot.png)\n\n"))
+
+  ;; A wrapped resource_link -> a clickable markdown link.
+  (should (equal (agent-shell--tool-call-content-text
+                  [((type . "content")
+                    (content . ((type . "resource_link")
+                                (name . "report.pdf")
+                                (uri . "file:///tmp/report.pdf"))))])
+                 "\n\n[report.pdf](file:///tmp/report.pdf)\n\n"))
+
+  ;; A bare text item (no `content' wrapper) still contributes its text.
+  (should (equal (agent-shell--tool-call-content-text
+                  [((type . "text") (text . "bare"))])
+                 "bare"))
+
+  ;; Multiple items are joined with blank lines.
+  (should (equal (agent-shell--tool-call-content-text
+                  [((type . "content")
+                    (content . ((type . "text") (text . "a"))))
+                   ((type . "content")
+                    (content . ((type . "text") (text . "b"))))])
+                 "a\n\nb")))
+
+(ert-deftest agent-shell--format-console-block-escapes-nested-fences-test ()
+  "A console block must outlive any ``` fences inside its own content.
+
+Command output that contains its own fenced block (eg. `cat'ing a markdown
+file) would otherwise close the wrapper early and leak literal fences."
+  ;; Plain text keeps the canonical 3-backtick fence.
+  (let ((block (agent-shell--format-console-block "plain output")))
+    (should (string-prefix-p "```console\n" block))
+    (should-not (string-prefix-p "````" block)))
+  ;; Content with a ``` run gets a longer (4-backtick) fence.
+  (let ((block (agent-shell--format-console-block "before\n```sh\nx\n```\nafter")))
+    (should (string-prefix-p "````console\n" block))
+    (should (string-suffix-p "\n````" block))))
 
 (ert-deftest agent-shell--truncate-tool-lines-test ()
   "Keep short lines intact and shorten only long tool call lines."
@@ -1195,6 +1250,721 @@ is handed to `agent-shell--set-session-title'."
                                (title . "Render Tool Updates")))))
         (should (equal title "Render Tool Updates"))))))
 
+(ert-deftest agent-shell--on-notification-read-tool-call-shows-path-test ()
+  "Read calls with a generic title should show the path in the header.
+
+Agents like pi-acp send `read' calls with `title' \"read\" and the file path
+only in `rawInput.path' / `locations'.  The header must surface the path rather
+than repeating the kind as \"read  read\"."
+  (let ((state (list (cons :buffer (current-buffer))
+                     (cons :tool-calls nil)
+                     (cons :activity-group-count 0)
+                     (cons :expanded-activity-group nil)
+                     (cons :last-entry-type "agent_message_chunk")
+                     (cons :last-activity-time nil)))
+        (rendered-title nil))
+    (cl-letf (((symbol-function 'agent-shell--active-requests-p)
+               (lambda (_state) t))
+              ((symbol-function 'agent-shell--append-transcript)
+               #'ignore)
+              ((symbol-function 'agent-shell--cancel-idle-timer)
+               #'ignore)
+              ((symbol-function 'agent-shell--emit-event)
+               #'ignore)
+              ((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest args)
+                 (when (equal (plist-get args :block-id) "tc1")
+                   (setq rendered-title (plist-get args :label-right))))))
+      (agent-shell--on-notification
+       :state state
+       :acp-notification
+       '((method . "session/update")
+         (params
+          (update
+           (sessionUpdate . "tool_call")
+           (toolCallId . "tc1")
+           (title . "read")
+           (status . "pending")
+           (kind . "read")
+           (locations . [((path . "/tmp/project/modules/darwin/common.nix"))])
+           (rawInput (path . "modules/darwin/common.nix"))))))
+      (setq rendered-title (substring-no-properties (or rendered-title "")))
+      ;; The path is shown, ...
+      (should (string-match-p (regexp-quote "modules/darwin/common.nix")
+                              rendered-title))
+      ;; ... and the redundant bare "read" title is not repeated.
+      (should-not (equal (string-trim rendered-title) "read")))))
+
+(ert-deftest agent-shell--on-notification-out-of-turn-message-renders-content-test ()
+  "An out-of-turn `agent_message_chunk' renders its content directly, above the prompt.
+
+Reproduces the background-subagent burst that arrives after
+`end_turn' (claude-agent-acp issue #824): with no request in
+flight, the chunk renders as ordinary agent output above the fresh
+prompt -- unlabeled, not as an error fragment."
+  (let ((agent-shell--stream-render-interval nil)
+        (state (list (cons :chunked-group-count 0)
+                     ;; Turn 1 ended with an agent message; the out-of-turn
+                     ;; burst is kept separate by its dedicated namespace, not
+                     ;; by group/create-new state.
+                     (cons :last-entry-type "agent_message_chunk")
+                     ;; No request in flight => the update is out of turn.
+                     (cons :active-requests nil)
+                     (cons :last-activity-time nil)
+                     (cons :last-agent-message-id nil)))
+        (captured nil)
+        (above-flag nil))
+    (cl-letf (((symbol-function 'agent-shell--emit-event) #'ignore)
+              ((symbol-function 'agent-shell--append-transcript)
+               #'ignore)
+              ((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest args)
+                 (setq captured args)
+                 (setq above-flag (bound-and-true-p agent-shell--render-above-prompt)))))
+      (agent-shell--on-notification
+       :state state
+       :acp-notification '((method . "session/update")
+                           (params
+                            (update
+                             (sessionUpdate . "agent_message_chunk")
+                             (content (type . "text") (text . "pong"))))))
+      ;; Content rendered, not the "ACP server bug" error body.
+      (should (equal (plist-get captured :body) "pong"))
+      ;; Rendered plainly, no label -- like ordinary agent output.
+      (should-not (plist-get captured :label-left))
+      ;; Dispatched with above-prompt placement active.
+      (should above-flag)
+      ;; Separated from the previous turn by its dedicated namespace.
+      (should (equal (plist-get captured :namespace-id) "out-of-turn")))))
+
+(ert-deftest agent-shell--on-notification-in-turn-message-unlabeled-test ()
+  "An in-turn `agent_message_chunk' renders inline, not above the prompt.
+
+Above-prompt placement applies only when no request is in flight;
+ordinary streaming output stays in the normal flow."
+  (let ((agent-shell--stream-render-interval nil)
+        (state (list (cons :chunked-group-count 0)
+                     (cons :last-entry-type "agent_message_chunk")
+                     (cons :active-requests '(((:method . "session/prompt"))))
+                     (cons :last-activity-time nil)
+                     (cons :last-agent-message-id nil)))
+        (captured nil)
+        (above-flag 'unset))
+    (cl-letf (((symbol-function 'agent-shell--emit-event) #'ignore)
+              ((symbol-function 'agent-shell--append-transcript)
+               #'ignore)
+              ((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest args)
+                 (setq captured args)
+                 (setq above-flag (bound-and-true-p agent-shell--render-above-prompt)))))
+      (agent-shell--on-notification
+       :state state
+       :acp-notification '((method . "session/update")
+                           (params
+                            (update
+                             (sessionUpdate . "agent_message_chunk")
+                             (content (type . "text") (text . "hello"))))))
+      (should (equal (plist-get captured :body) "hello"))
+      (should-not (plist-get captured :label-left))
+      (should-not above-flag))))
+
+(ert-deftest agent-shell--on-notification-out-of-turn-thought-is-separate-test ()
+  "An out-of-turn thought renders above the prompt in a separate namespace."
+  (let ((agent-shell--stream-render-interval nil)
+        (state (list (cons :chunked-group-count 0)
+                     (cons :activity-group-count 0)
+                     (cons :activity-thoughts nil)
+                     (cons :last-entry-type "agent_thought_chunk")
+                     (cons :active-requests nil)
+                     (cons :last-activity-time nil)))
+        (captured nil)
+        (above-flag nil))
+    (cl-letf (((symbol-function 'agent-shell--append-transcript) #'ignore)
+              ((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest args)
+                 ;; The thought branch also refreshes the activity-group
+                 ;; header; capture the thought fragment itself (the call
+                 ;; carrying the body).
+                 (when (plist-get args :body)
+                   (setq captured args)
+                   (setq above-flag (bound-and-true-p agent-shell--render-above-prompt))))))
+      (agent-shell--on-notification
+       :state state
+       :acp-notification '((method . "session/update")
+                           (params
+                            (update
+                             (sessionUpdate . "agent_thought_chunk")
+                             (content (type . "text") (text . "still working"))))))
+      (should (equal (plist-get captured :body) "still working"))
+      (should above-flag)
+      (should (equal (plist-get captured :namespace-id) "out-of-turn")))))
+
+(ert-deftest agent-shell--on-notification-out-of-turn-user-message-reports-anomaly-test ()
+  "An out-of-turn user message reports an anomaly without inserting a prompt."
+  (let ((state (list (cons :active-requests nil)
+                     (cons :last-entry-type nil)
+                     (cons :last-activity-time nil)
+                     (cons :agent-config '((:mode-line-name . "Test agent")))))
+        (captured nil)
+        (above-flag nil))
+    (cl-letf (((symbol-function 'agent-shell--update-text)
+               (lambda (&rest _args)
+                 (ert-fail "Out-of-turn user message inserted a prompt")))
+              ((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest args)
+                 (setq captured args)
+                 (setq above-flag (bound-and-true-p agent-shell--render-above-prompt)))))
+      (agent-shell--on-notification
+       :state state
+       :acp-notification '((method . "session/update")
+                           (params
+                            (update
+                             (sessionUpdate . "user_message_chunk")
+                             (content (type . "text") (text . "unexpected"))))))
+      (should (equal (plist-get captured :block-id)
+                     "out-of-turn-user-message-chunk"))
+      (should (string-search "Test agent" (plist-get captured :body)))
+      (should above-flag))))
+
+(ert-deftest agent-shell--on-notification-out-of-turn-raises-busy-indicator-test ()
+  "An out-of-turn update raises the busy indicator and arms its debounce timer.
+
+The subagent burst arriving after `end_turn' has no request in flight and the
+normal heartbeat already stopped, so activity would otherwise appear with no
+notice.  Re-raise the heartbeat and arm a timer to clear it once the burst
+goes quiet."
+  (let ((agent-shell--stream-render-interval nil)
+        (heartbeat (agent-shell-heartbeat-make :on-heartbeat (lambda (_value _status))))
+        (state nil))
+    (setq state (list (cons :chunked-group-count 0)
+                      (cons :last-entry-type nil)
+                      (cons :active-requests nil)
+                      (cons :last-activity-time nil)
+                      (cons :last-agent-message-id nil)
+                      (cons :heartbeat heartbeat)
+                      (cons :out-of-turn-timer nil)))
+    (cl-letf (((symbol-function 'agent-shell--emit-event) #'ignore)
+              ((symbol-function 'agent-shell--append-transcript) #'ignore)
+              ((symbol-function 'agent-shell--update-fragment) #'ignore))
+      (unwind-protect
+          (progn
+            (agent-shell--on-notification
+             :state state
+             :acp-notification '((method . "session/update")
+                                 (params
+                                  (update
+                                   (sessionUpdate . "agent_message_chunk")
+                                   (content (type . "text") (text . "pong"))))))
+            (should (memq (map-nested-elt state '(:heartbeat :status)) '(started busy)))
+            (should (timerp (map-elt state :out-of-turn-timer))))
+        (when-let* ((timer (map-elt state :out-of-turn-timer)))
+          (cancel-timer timer))
+        (agent-shell-heartbeat-stop :heartbeat heartbeat)))))
+
+(ert-deftest agent-shell--on-notification-in-turn-does-not-arm-out-of-turn-timer-test ()
+  "An in-turn update leaves the out-of-turn debounce timer unarmed.
+
+While a request is in flight the normal heartbeat already runs, so the
+out-of-turn re-raise must not apply."
+  (let ((agent-shell--stream-render-interval nil)
+        (heartbeat (agent-shell-heartbeat-make :on-heartbeat (lambda (_value _status))))
+        (state nil))
+    (setq state (list (cons :chunked-group-count 0)
+                      (cons :last-entry-type "agent_message_chunk")
+                      (cons :active-requests '(((:method . "session/prompt"))))
+                      (cons :last-activity-time nil)
+                      (cons :last-agent-message-id nil)
+                      (cons :heartbeat heartbeat)
+                      (cons :out-of-turn-timer nil)))
+    (cl-letf (((symbol-function 'agent-shell--emit-event) #'ignore)
+              ((symbol-function 'agent-shell--append-transcript) #'ignore)
+              ((symbol-function 'agent-shell--update-fragment) #'ignore))
+      (agent-shell--on-notification
+       :state state
+       :acp-notification '((method . "session/update")
+                           (params
+                            (update
+                             (sessionUpdate . "agent_message_chunk")
+                             (content (type . "text") (text . "hello"))))))
+      (should-not (map-elt state :out-of-turn-timer)))))
+
+(ert-deftest agent-shell--clear-out-of-turn-activity-respects-in-flight-request-test ()
+  "Clearing the out-of-turn indicator stops the heartbeat only when idle.
+
+A real turn that started during the debounce window keeps the busy indicator;
+otherwise the debounce stops it."
+  ;; Idle: heartbeat stops.
+  (let ((heartbeat (agent-shell-heartbeat-make :start t :on-heartbeat (lambda (_value _status)))))
+    (unwind-protect
+        (let ((state (list (cons :active-requests nil)
+                           (cons :heartbeat heartbeat)
+                           (cons :out-of-turn-timer 'armed))))
+          (agent-shell--clear-out-of-turn-activity state)
+          (should (eq (map-nested-elt state '(:heartbeat :status)) 'ended))
+          (should-not (map-elt state :out-of-turn-timer)))
+      (agent-shell-heartbeat-stop :heartbeat heartbeat)))
+  ;; Request in flight: heartbeat stays busy.
+  (let ((heartbeat (agent-shell-heartbeat-make :start t :on-heartbeat (lambda (_value _status)))))
+    (unwind-protect
+        (let ((state (list (cons :active-requests '(((:method . "session/prompt"))))
+                           (cons :heartbeat heartbeat)
+                           (cons :out-of-turn-timer 'armed))))
+          (agent-shell--clear-out-of-turn-activity state)
+          (should (memq (map-nested-elt state '(:heartbeat :status)) '(started busy))))
+      (agent-shell-heartbeat-stop :heartbeat heartbeat))))
+
+(ert-deftest agent-shell--clear-out-of-turn-activity-renders-deferred-markup-test ()
+  "Clearing the out-of-turn indicator renders held-back markup when idle.
+
+An out-of-turn burst arrives after `end_turn', so the turn's own
+deferred render has already run.  A message ending in a list item
+leaves that item raw in the shell and its viewport until the burst's
+quiet period renders it.  The timer runs in whatever buffer is current,
+so the render must target the state's buffers.  A request in flight
+still owns the trailing line, so nothing renders then."
+  (let ((shell-buffer (generate-new-buffer "*agent-shell-test-shell*"))
+        (viewport-buffer (generate-new-buffer "*agent-shell-test-viewport*"))
+        (other-buffer (generate-new-buffer "*agent-shell-test-other*")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell-viewport--buffer)
+                   (lambda (&rest _) viewport-buffer))
+                  ((symbol-function 'agent-shell-viewport--update-header)
+                   (lambda (&rest _))))
+          (with-current-buffer viewport-buffer
+            (agent-shell-viewport-view-mode))
+          (dolist (buffer (list shell-buffer viewport-buffer))
+            (with-current-buffer buffer
+              (let ((inhibit-read-only t))
+                (insert (propertize "Left:\n\n1. One\n2. Two\n3. Three"
+                                    'agent-shell-ui-section 'body)))))
+          (cl-flet ((last-line-rendered-p (buffer)
+                      (with-current-buffer buffer
+                        (goto-char (point-max))
+                        (beginning-of-line)
+                        (get-text-property (point) 'agent-shell-markdown-list-rendered))))
+            ;; Request in flight: left raw.
+            (with-current-buffer other-buffer
+              (agent-shell--clear-out-of-turn-activity
+               (list (cons :buffer shell-buffer)
+                     (cons :active-requests '(((:method . "session/prompt"))))
+                     (cons :heartbeat nil)
+                     (cons :out-of-turn-timer 'armed))))
+            (should-not (last-line-rendered-p shell-buffer))
+            (should-not (last-line-rendered-p viewport-buffer))
+            ;; Idle: rendered in both buffers.
+            (with-current-buffer other-buffer
+              (agent-shell--clear-out-of-turn-activity
+               (list (cons :buffer shell-buffer)
+                     (cons :active-requests nil)
+                     (cons :heartbeat nil)
+                     (cons :out-of-turn-timer 'armed))))
+            (should (last-line-rendered-p shell-buffer))
+            (should (last-line-rendered-p viewport-buffer))))
+      (mapc #'kill-buffer (list shell-buffer viewport-buffer other-buffer)))))
+
+(ert-deftest agent-shell--note-out-of-turn-activity-arms-without-busy-indicator-test ()
+  "The out-of-turn quiet period is timed even with the busy indicator off.
+
+The timer that clears the indicator is also what renders the burst's
+held-back markup, so leaving it unarmed left that markup raw."
+  (dolist (show '(nil t))
+    (let* ((agent-shell-show-busy-indicator show)
+           (heartbeat (agent-shell-heartbeat-make :on-heartbeat (lambda (_value _status))))
+           (state (list (cons :heartbeat heartbeat)
+                        (cons :out-of-turn-timer nil))))
+      (unwind-protect
+          (progn
+            (agent-shell--note-out-of-turn-activity state)
+            (should (timerp (map-elt state :out-of-turn-timer)))
+            ;; Only the indicator itself depends on the setting.
+            (should (eq (and (memq (map-nested-elt state '(:heartbeat :status))
+                                   '(started busy))
+                             t)
+                        show)))
+        (when-let* ((timer (map-elt state :out-of-turn-timer)))
+          (cancel-timer timer))
+        (agent-shell-heartbeat-stop :heartbeat heartbeat)))))
+
+(ert-deftest agent-shell--busy-indicator-frame-marks-out-of-turn-test ()
+  "The busy indicator prefixes an after-turn glyph while an out-of-turn burst streams.
+
+An in-turn spinner stays bare; an out-of-turn one (with a live
+`:out-of-turn-timer') gets the `↩' cue so it does not read as a fresh turn."
+  (let ((base (list (cons :heartbeat (list (cons :status 'busy) (cons :value 3))))))
+    ;; In-turn: no out-of-turn timer, bare spinner.
+    (cl-letf (((symbol-function 'agent-shell--state)
+               (lambda () (append base (list (cons :out-of-turn-timer nil))))))
+      (should (agent-shell--busy-indicator-frame))
+      (should-not (string-search "↩" (agent-shell--busy-indicator-frame))))
+    ;; Out-of-turn: timer armed, marker present.
+    (cl-letf (((symbol-function 'agent-shell--state)
+               (lambda () (append base (list (cons :out-of-turn-timer 'armed))))))
+      (should (string-search "↩" (agent-shell--busy-indicator-frame))))))
+
+(ert-deftest agent-shell--on-notification-tool-call-display-terminal-renders-title-command-test ()
+  "Display-only terminal execute calls should render the full title in the body.
+
+Agents like pi-acp send execute commands in `title' and attach terminal output
+via terminal content plus `_meta', without populating `rawInput.command'.  The
+header should stay one-line while the body shows the full multi-line command."
+  (let ((state (list (cons :buffer (current-buffer))
+                     (cons :tool-calls nil)
+                     (cons :activity-group-count 0)
+                     (cons :expanded-activity-group nil)
+                     (cons :last-entry-type "agent_message_chunk")
+                     (cons :last-activity-time nil)))
+        (rendered-body nil)
+        (rendered-title nil))
+    (cl-letf (((symbol-function 'agent-shell--active-requests-p)
+               (lambda (_state) t))
+              ((symbol-function 'agent-shell--append-transcript)
+               #'ignore)
+              ((symbol-function 'agent-shell--cancel-idle-timer)
+               #'ignore)
+              ((symbol-function 'agent-shell--emit-event)
+               #'ignore)
+              ((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest args)
+                 (when (equal (plist-get args :block-id) "tc1")
+                   (setq rendered-body (plist-get args :body))
+                   (setq rendered-title (plist-get args :label-right))))))
+      (agent-shell--on-notification
+       :state state
+       :acp-notification
+       '((method . "session/update")
+         (params
+          (update
+           (sessionUpdate . "tool_call")
+           (toolCallId . "tc1")
+           (title . "cd /tmp/project\ngit status")
+           (status . "pending")
+           (kind . "execute")
+           (content . [((type . "terminal")
+                        (terminalId . "tc1"))])))))
+      (should (string-match-p
+               (regexp-quote "```console\ncd /tmp/project\ngit status\n```")
+               rendered-body))
+      (should (equal (substring-no-properties rendered-title)
+                     "cd /tmp/project…")))))
+
+(ert-deftest agent-shell--on-notification-tool-call-display-terminal-output-accumulates-test ()
+  "Display-only terminal output deltas should append across updates."
+  (let ((state (list (cons :buffer (current-buffer))
+                     (cons :tool-calls nil)
+                     (cons :activity-group-count 0)
+                     (cons :expanded-activity-group nil)
+                     (cons :last-entry-type "agent_message_chunk")
+                     (cons :last-activity-time nil)))
+        (rendered-body nil))
+    (cl-letf (((symbol-function 'agent-shell--active-requests-p)
+               (lambda (_state) t))
+              ((symbol-function 'agent-shell--append-transcript)
+               #'ignore)
+              ((symbol-function 'agent-shell--cancel-idle-timer)
+               #'ignore)
+              ((symbol-function 'agent-shell--emit-event)
+               #'ignore)
+              ((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest args)
+                 (when (equal (plist-get args :block-id) "tc1")
+                   (setq rendered-body (plist-get args :body))))))
+      (agent-shell--on-notification
+       :state state
+       :acp-notification
+       '((method . "session/update")
+         (params
+          (update
+           (sessionUpdate . "tool_call")
+           (toolCallId . "tc1")
+           (title . "printf 'hi'\npwd")
+           (status . "pending")
+           (kind . "execute")
+           (content . [((type . "terminal")
+                        (terminalId . "tc1"))])))))
+      (agent-shell--on-notification
+       :state state
+       :acp-notification
+       '((method . "session/update")
+         (params
+          (update
+           (sessionUpdate . "tool_call_update")
+           (toolCallId . "tc1")
+           (_meta
+            (terminal_output
+             (terminal_id . "tc1")
+             (data . "first line\n")))))))
+      (agent-shell--on-notification
+       :state state
+       :acp-notification
+       '((method . "session/update")
+         (params
+          (update
+           (sessionUpdate . "tool_call_update")
+           (toolCallId . "tc1")
+           (_meta
+            (terminal_output
+             (terminal_id . "tc1")
+             (data . "second line\n")))))))
+      (should (string-match-p (regexp-quote "first line\nsecond line") rendered-body))
+      (should (equal (map-nested-elt state '(:tool-calls "tc1" :terminal-output))
+                     "first line\nsecond line\n")))))
+
+(ert-deftest agent-shell--on-notification-tool-call-display-terminal-preserves-output-on-sparse-update-test ()
+  "Sparse updates should keep already-seen display-terminal output visible."
+  (let ((state (list (cons :buffer (current-buffer))
+                     (cons :tool-calls nil)
+                     (cons :activity-group-count 0)
+                     (cons :expanded-activity-group nil)
+                     (cons :last-entry-type "agent_message_chunk")
+                     (cons :last-activity-time nil)))
+        (rendered-body nil))
+    (cl-letf (((symbol-function 'agent-shell--active-requests-p)
+               (lambda (_state) t))
+              ((symbol-function 'agent-shell--append-transcript)
+               #'ignore)
+              ((symbol-function 'agent-shell--cancel-idle-timer)
+               #'ignore)
+              ((symbol-function 'agent-shell--emit-event)
+               #'ignore)
+              ((symbol-function 'agent-shell--delete-fragment)
+               (lambda (&rest _args) nil))
+              ((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest args)
+                 (when (equal (plist-get args :block-id) "tc1")
+                   (setq rendered-body (plist-get args :body))))))
+      (agent-shell--on-notification
+       :state state
+       :acp-notification
+       '((method . "session/update")
+         (params
+          (update
+           (sessionUpdate . "tool_call")
+           (toolCallId . "tc1")
+           (title . "printf 'hi'")
+           (status . "pending")
+           (kind . "execute")
+           (content . [((type . "terminal")
+                        (terminalId . "tc1"))])))))
+      (agent-shell--on-notification
+       :state state
+       :acp-notification
+       '((method . "session/update")
+         (params
+          (update
+           (sessionUpdate . "tool_call_update")
+           (toolCallId . "tc1")
+           (_meta
+            (terminal_output
+             (terminal_id . "tc1")
+             (data . "hello from terminal\n")))))))
+      (agent-shell--on-notification
+       :state state
+       :acp-notification
+       '((method . "session/update")
+         (params
+          (update
+           (sessionUpdate . "tool_call_update")
+           (toolCallId . "tc1")
+           (status . "completed")))))
+      (should (string-match-p (regexp-quote "hello from terminal") rendered-body)))))
+
+(ert-deftest agent-shell--on-notification-tool-call-display-terminal-exit-fails-status-test ()
+  "Non-zero terminal exits stay failed through completion and transcript."
+  (let ((state (list (cons :buffer (current-buffer))
+                     (cons :tool-calls nil)
+                     (cons :activity-group-count 0)
+                     (cons :expanded-activity-group nil)
+                     (cons :last-entry-type "agent_message_chunk")
+                     (cons :last-activity-time nil)))
+        transcript-entries)
+    (cl-letf (((symbol-function 'agent-shell--active-requests-p)
+               (lambda (_state) t))
+              ((symbol-function 'agent-shell--append-transcript)
+               (lambda (&rest args)
+                 (push (plist-get args :text) transcript-entries)))
+              ((symbol-function 'agent-shell--cancel-idle-timer)
+               #'ignore)
+              ((symbol-function 'agent-shell--emit-event)
+               #'ignore)
+              ((symbol-function 'agent-shell--delete-fragment)
+               #'ignore)
+              ((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest _args) nil)))
+      (agent-shell--on-notification
+       :state state
+       :acp-notification
+       '((method . "session/update")
+         (params
+          (update
+           (sessionUpdate . "tool_call")
+           (toolCallId . "tc1")
+           (title . "false")
+           (status . "pending")
+           (kind . "execute")
+           (content . [((type . "terminal")
+                        (terminalId . "tc1"))])))))
+      (agent-shell--on-notification
+       :state state
+       :acp-notification
+       '((method . "session/update")
+         (params
+          (update
+           (sessionUpdate . "tool_call_update")
+           (toolCallId . "tc1")
+           (_meta
+            (terminal_exit
+             (terminal_id . "tc1")
+             (exit_code . 1)))))))
+      (should (equal (map-nested-elt state '(:tool-calls "tc1" :status))
+                     "failed"))
+      ;; A later protocol-level completion must not erase the terminal failure.
+      (agent-shell--on-notification
+       :state state
+       :acp-notification
+       '((method . "session/update")
+         (params
+          (update
+           (sessionUpdate . "tool_call_update")
+           (toolCallId . "tc1")
+           (status . "completed")))))
+      (should (equal (map-nested-elt state '(:tool-calls "tc1" :status))
+                     "failed"))
+      (should (= (length transcript-entries) 1))
+      (should (string-match-p
+               (regexp-quote "### Tool Call [failed]")
+               (car transcript-entries))))))
+
+(ert-deftest agent-shell--on-notification-tool-call-rawinput-command-still-renders-test ()
+  "Execute calls with `rawInput.command' should keep rendering as before."
+  (let ((state (list (cons :buffer (current-buffer))
+                     (cons :tool-calls nil)
+                     (cons :activity-group-count 0)
+                     (cons :expanded-activity-group nil)
+                     (cons :last-entry-type "agent_message_chunk")
+                     (cons :last-activity-time nil)))
+        (rendered-body nil))
+    (cl-letf (((symbol-function 'agent-shell--active-requests-p)
+               (lambda (_state) t))
+              ((symbol-function 'agent-shell--append-transcript)
+               #'ignore)
+              ((symbol-function 'agent-shell--cancel-idle-timer)
+               #'ignore)
+              ((symbol-function 'agent-shell--emit-event)
+               #'ignore)
+              ((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest args)
+                 (when (equal (plist-get args :block-id) "tc1")
+                   (setq rendered-body (plist-get args :body))))))
+      (agent-shell--on-notification
+       :state state
+       :acp-notification
+       '((method . "session/update")
+         (params
+          (update
+           (sessionUpdate . "tool_call")
+           (toolCallId . "tc1")
+           (title . "Bash")
+           (status . "pending")
+           (kind . "execute")
+           (rawInput
+            (command . "printf 'hello'\npwd"))))))
+      (should (string-match-p
+               (regexp-quote "```console\nprintf 'hello'\npwd\n```")
+               rendered-body)))))
+
+(ert-deftest agent-shell--on-notification-read-body-renders-verbatim-test ()
+  "Read file content must render verbatim, not as markdown.
+
+A read body is raw file content; markdown-significant syntax (#, ```, *)
+must survive rendering instead of being interpreted as headers/code/bold."
+  (let ((state (list (cons :buffer (current-buffer))
+                     (cons :tool-calls nil)
+                     (cons :activity-group-count 0)
+                     (cons :expanded-activity-group nil)
+                     (cons :last-entry-type "agent_message_chunk")
+                     (cons :last-activity-time nil)))
+        (rendered-body nil))
+    (cl-letf (((symbol-function 'agent-shell--active-requests-p)
+               (lambda (_state) t))
+              ((symbol-function 'agent-shell--append-transcript)
+               #'ignore)
+              ((symbol-function 'agent-shell--cancel-idle-timer)
+               #'ignore)
+              ((symbol-function 'agent-shell--emit-event)
+               #'ignore)
+              ((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest args)
+                 (when (equal (plist-get args :block-id) "tc1")
+                   (setq rendered-body (plist-get args :body))))))
+      (agent-shell--on-notification
+       :state state
+       :acp-notification
+       '((method . "session/update")
+         (params
+          (update
+           (sessionUpdate . "tool_call")
+           (toolCallId . "tc1")
+           (title . "read")
+           (status . "completed")
+           (kind . "read")
+           (rawInput (path . "notes.md"))
+           (content . [((type . "content")
+                        (content (type . "text")
+                                 (text . "# Heading\ntext\n```sh\ncode\n```\n")))])))))
+      ;; The body wraps the content in a fence ...
+      (should (string-match-p (rx bos (* (any " \n")) (>= 3 "`")) rendered-body))
+      ;; ... long enough to contain the inner ``` run ...
+      (should (string-match-p "````" rendered-body))
+      ;; ... and rendering it preserves the literal '#' (not a header).
+      (with-temp-buffer
+        (insert rendered-body)
+        (agent-shell-markdown-replace-markup :render-images nil :highlight-blocks t)
+        (should (string-match-p "# Heading"
+                                (buffer-substring-no-properties (point-min) (point-max))))))))
+
+(ert-deftest agent-shell--on-notification-session-info-update-sets-title-test ()
+  "`session_info_update' should update the session title, not fall to Unhandled.
+
+Agents like pi-acp push the session title via a `session_info_update'
+notification; agent-shell must consume it (updating `(:session :title)') instead
+of rendering the \"Unhandled notification\" feature-request block."
+  (let* ((session (list (cons :id "s1") (cons :title "seed-title")))
+         (state (list (cons :buffer (current-buffer))
+                      (cons :session session)
+                      (cons :tool-calls nil)
+                      (cons :last-entry-type "agent_message_chunk")
+                      (cons :last-activity-time nil)))
+         (block-ids nil)
+         (acp-logging-enabled t)
+         (agent-shell--state state))
+    (cl-letf (((symbol-function 'agent-shell--active-requests-p)
+               (lambda (_state) t))
+              ((symbol-function 'agent-shell--append-transcript)
+               #'ignore)
+              ((symbol-function 'agent-shell--cancel-idle-timer)
+               #'ignore)
+              ((symbol-function 'agent-shell--emit-event)
+               #'ignore)
+              ((symbol-function 'agent-shell--update-header-and-mode-line)
+               #'ignore)
+              ((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest args)
+                 (push (plist-get args :block-id) block-ids))))
+      (agent-shell--on-notification
+       :state state
+       :acp-notification
+       '((method . "session/update")
+         (params
+          (update
+           (sessionUpdate . "session_info_update")
+           (title . "Investigate rendering bugs")
+           (updatedAt . "2026-06-29T15:24:55.636Z")))))
+      ;; Title updated ...
+      (should (equal (map-nested-elt state '(:session :title))
+                     "Investigate rendering bugs"))
+      ;; ... and no Unhandled fragment rendered.
+      (should-not (member "unhandled-notification" block-ids)))))
+
 (ert-deftest agent-shell--collect-attached-files-test ()
   "Test `agent-shell--collect-attached-files' function."
   ;; Test with empty list
@@ -1632,6 +2402,51 @@ them again: the question already did."
         (should (eq processed answer))
         (should (equal displayed (unless answer '(:skip-summary t))))))))
 
+(ert-deftest agent-shell--send-command-cancel-skips-question-while-paused-test ()
+  "Test a cancelled turn does not ask to continue a paused queue.
+
+A paused queue sends nothing (see `agent-shell--prompt-queue-paused-p'),
+so answering yes would do nothing.  Show the queue's commands instead."
+  (let ((captured-on-success nil)
+        (processed nil)
+        (displayed nil)
+        (asked nil)
+        (agent-shell--state (list (cons :buffer (current-buffer))
+                                  (cons :event-subscriptions nil)
+                                  (cons :client 'test-client)
+                                  (cons :session (list (cons :id "test-session") (cons :title nil)))
+                                  (cons :last-entry-type nil)
+                                  (cons :tool-calls nil)
+                                  (cons :pending-prompts (list "sorted by size"))
+                                  (cons :prompt-queue-paused 'steering)
+                                  (cons :usage (list (cons :total-tokens 0)))
+                                  (cons :idle-timer nil)))
+        (agent-shell-show-busy-indicator nil)
+        (agent-shell-show-usage-at-turn-end nil))
+    (cl-letf (((symbol-function 'agent-shell--state)
+               (lambda () agent-shell--state))
+              ((symbol-function 'agent-shell--send-request)
+               (lambda (&rest args)
+                 (setq captured-on-success (plist-get args :on-success))))
+              ((symbol-function 'agent-shell--finish-output)
+               (lambda (&rest _)))
+              ((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest _)))
+              ((symbol-function 'agent-shell--prompt-queue-display)
+               (lambda (&rest args) (setq displayed (or args t))))
+              ((symbol-function 'y-or-n-p)
+               (lambda (&rest _) (setq asked t)))
+              ((symbol-function 'agent-shell--prompt-queue-process-next)
+               (lambda (&rest _) (setq processed t))))
+      (agent-shell--send-command
+       :prompt "Hello"
+       :shell-buffer (current-buffer))
+      (should captured-on-success)
+      (funcall captured-on-success '((stopReason . "cancelled")))
+      (should-not asked)
+      (should-not processed)
+      (should (eq displayed t)))))
+
 (ert-deftest agent-shell--send-command-emits-input-submitted-with-prompt-test ()
   "Test `input-submitted' carries the expanded prompt text."
   (let ((received-events nil)
@@ -1714,24 +2529,132 @@ compose buffer keeps its draft in place and stays in edit mode."
           ;; No snapshot is needed since nothing was wiped.
           (should-not agent-shell-viewport--compose-snapshot))))))
 
+(ert-deftest agent-shell--send-command-preserves-viewport-history-test ()
+  "Sending a queued command must not replace a historical interaction."
+  (let ((agent-shell-show-busy-indicator nil)
+        (agent-shell--state (list (cons :buffer (current-buffer))
+                                  (cons :event-subscriptions nil)
+                                  (cons :client 'test-client)
+                                  (cons :session (list (cons :id "test-session")
+                                                       (cons :title "a title")))
+                                  (cons :last-entry-type nil)
+                                  (cons :tool-calls nil)
+                                  (cons :idle-timer nil)))
+        initialized)
+    (cl-letf (((symbol-function 'agent-shell--state)
+               (lambda () agent-shell--state))
+              ((symbol-function 'agent-shell--send-request)
+               (lambda (&rest _)))
+              ((symbol-function 'agent-shell--append-transcript)
+               (lambda (&rest _)))
+              ((symbol-function 'agent-shell-viewport--showing-latest-p)
+               (lambda () nil))
+              ((symbol-function 'agent-shell-viewport--initialize)
+               (lambda (&rest _) (setq initialized t))))
+      (with-temp-buffer
+        (let ((viewport-buffer (current-buffer)))
+          (setq-local major-mode 'agent-shell-viewport-view-mode)
+          (insert "historical interaction")
+          (cl-letf (((symbol-function 'agent-shell-viewport--buffer)
+                     (lambda (&rest _) viewport-buffer)))
+            (agent-shell--send-command
+             :prompt "queued prompt"
+             :shell-buffer (current-buffer)))
+          (should-not initialized)
+          (should (equal (buffer-string) "historical interaction")))))))
+
+(ert-deftest agent-shell-viewport-view-last-from-compose-parks-draft-test ()
+  "Test `agent-shell-viewport-view-last' parks the draft when leaving compose.
+
+Viewing the newest page from compose must keep the draft for
+`agent-shell-viewport-reply' to restore, as leaving compose by paging
+back does.  With no interaction to show, compose stays as it is."
+  (dolist (interaction '(((:prompt . "newest") (:response . "answer")) nil))
+    (let ((viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]")))
+      (unwind-protect
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                       (lambda () nil))
+                      ((symbol-function 'agent-shell-goto-last-interaction)
+                       (lambda () nil))
+                      ((symbol-function 'agent-shell-interaction-at-point)
+                       (lambda () interaction))
+                      ((symbol-function 'agent-shell-viewport--initialize)
+                       (lambda (&rest _) nil)))
+              (agent-shell-viewport-edit-mode)
+              (insert "my draft")
+              (goto-char 3)
+              (agent-shell-viewport-view-last)
+              (if interaction
+                  (progn
+                    (should (derived-mode-p 'agent-shell-viewport-view-mode))
+                    (should (equal agent-shell-viewport--compose-snapshot
+                                   '((:content . "my draft") (:location . 3)))))
+                (should (derived-mode-p 'agent-shell-viewport-edit-mode))
+                (should-not agent-shell-viewport--compose-snapshot))))
+        (kill-buffer viewport-buffer)))))
+
+(ert-deftest agent-shell-viewport-leaving-compose-without-draft-parks-nothing-test ()
+  "Test leaving compose parks no draft when its text was discarded or sent.
+
+Leaving compose parks whatever it holds, so a discarded draft, a prompt
+sent into a busy shell and an edited pending prompt must be cleared
+first, or the next `agent-shell-viewport-reply' restores them."
+  (dolist (leave '(cancel hold edit-pending))
+    (let ((viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
+          (agent-shell-prefer-viewport-interaction t)
+          (agent-shell-viewport-dismiss-on-send nil))
+      (unwind-protect
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                       (lambda () nil))
+                      ((symbol-function 'agent-shell-viewport--position)
+                       (lambda (&rest _) '((:current . 1) (:total . 1))))
+                      ((symbol-function 'agent-shell-viewport--show-page)
+                       (lambda (&rest _) nil))
+                      ((symbol-function 'agent-shell-viewport--shell-buffer)
+                       (lambda () viewport-buffer))
+                      ((symbol-function 'shell-maker-history-position)
+                       (lambda () 1))
+                      ((symbol-function 'y-or-n-p)
+                       (lambda (_) t))
+                      ((symbol-function 'agent-shell-viewport--hold-p)
+                       (lambda (&rest _) t))
+                      ((symbol-function 'agent-shell--prompt-send)
+                       (lambda (&rest _) nil))
+                      ((symbol-function 'agent-shell--prompt-queue-replace)
+                       (lambda (&rest _) nil))
+                      ((symbol-function 'agent-shell-goto-last-interaction)
+                       (lambda () nil))
+                      ((symbol-function 'agent-shell-interaction-at-point)
+                       (lambda () '((:prompt . "newest") (:response . "answer")))))
+              (agent-shell-viewport-edit-mode)
+              (insert "draft text")
+              (pcase leave
+                ('cancel (agent-shell-viewport-compose-cancel))
+                ('hold (agent-shell-viewport-compose-send-and-wait-for-response))
+                ('edit-pending
+                 (setq agent-shell-viewport--edit-pending-index 0
+                       agent-shell-viewport--edit-pending-prompt "old")
+                 (agent-shell-viewport-compose-send-and-wait-for-response)))
+              (should (derived-mode-p 'agent-shell-viewport-view-mode))
+              (should-not agent-shell-viewport--compose-snapshot)))
+        (kill-buffer viewport-buffer)))))
+
 (ert-deftest agent-shell-viewport-compose-send-and-dismiss-test ()
   "Composed prompts are sent, cleared, and dismissed or kept.
 
-`agent-shell-viewport--compose-queue' hands the draft onward and clears
-the compose buffer; `agent-shell-viewport-compose-send-and-dismiss'
-additionally dismisses the window.  An empty draft signals an error.
-
-Both seams are stubbed, since where the draft goes depends on whether a
-turn is running: mid-turn through `agent-shell--busy-submit', otherwise
-straight to the shell."
+`agent-shell-viewport--compose-deliver' hands the draft to
+`agent-shell--prompt-send' and clears the compose buffer;
+`agent-shell-viewport-compose-send-and-dismiss' additionally dismisses
+the window.  An empty draft signals an error."
   (let ((agent-shell-header-style 'graphical)
         queued dismissed)
     (cl-letf (((symbol-function 'agent-shell-viewport--shell-buffer)
                (lambda (&rest _) (current-buffer)))
-              ((symbol-function 'agent-shell--busy-submit)
-               (lambda (&rest args) (setq queued (plist-get args :prompt))))
-              ((symbol-function 'agent-shell--insert-to-shell-buffer)
-               (lambda (&rest args) (setq queued (plist-get args :text))))
+              ((symbol-function 'agent-shell--prompt-send)
+               (cl-function
+                (lambda (&key prompt &allow-other-keys) (setq queued prompt))))
               ((symbol-function 'agent-shell-viewport--dismiss)
                (lambda (&rest _) (setq dismissed t)))
               ((symbol-function 'agent-shell-viewport--position)
@@ -1751,7 +2674,7 @@ straight to the shell."
       (with-temp-buffer
         (agent-shell-viewport-edit-mode)
         (insert "another prompt")
-        (agent-shell-viewport--compose-queue)
+        (agent-shell-viewport--compose-deliver)
         (should (equal queued "another prompt"))
         (should (string-empty-p (string-trim (buffer-string))))
         (should-not dismissed))
@@ -1761,6 +2684,64 @@ straight to the shell."
         (agent-shell-viewport-edit-mode)
         (should-error (agent-shell-viewport-compose-send-and-dismiss))
         (should-not queued)))))
+
+(ert-deftest agent-shell-viewport-compose-send-override-takes-the-other-route-test ()
+  "The compose override really reaches the override function.
+
+\[agent-shell-viewport-compose-send-override] works by rebinding
+`agent-shell-busy-submit-default-function' around an ordinary send, so it
+only does anything if the send path actually reads that variable.  A
+dispatch that decided between queueing and steering some other way would
+leave this command a no-op that looks bound and does nothing.
+
+A draft carrying its own disposition is not overridden: the command that
+opened it named what it does, and that outranks both the setting and this."
+  (let ((agent-shell-header-style 'graphical)
+        ;; Skips the "Starting agent, please wait" guard, which is not what
+        ;; this covers.
+        (agent-shell-session-strategy 'new-deferred)
+        (agent-shell-busy-submit-default-function #'agent-shell-busy-submit-queue)
+        (agent-shell-busy-submit-override-function #'agent-shell-busy-submit-steer)
+        taken)
+    (cl-letf (((symbol-function 'agent-shell-viewport--shell-buffer)
+               (lambda (&rest _) (current-buffer)))
+              ((symbol-function 'agent-shell--prompt-queue-migrate) #'ignore)
+              ((symbol-function 'agent-shell--prompt-submittable-p)
+               (lambda (&rest _) nil))
+              ((symbol-function 'agent-shell--prompt-steerable-p)
+               (lambda (&rest _) t))
+              ((symbol-function 'agent-shell--prompt-steer-confirmed-p)
+               (lambda (&rest _) t))
+              ((symbol-function 'agent-shell--prompt-steer-or-queue)
+               (lambda (&rest _) (setq taken 'steered)))
+              ((symbol-function 'agent-shell--prompt-queue-enqueue)
+               (lambda (&rest _) (setq taken 'queued)))
+              ((symbol-function 'agent-shell-viewport--dismiss) #'ignore)
+              ((symbol-function 'agent-shell-viewport--position)
+               (lambda (&rest _) nil))
+              ((symbol-function 'agent-shell-viewport--update-header)
+               (lambda (&rest _) nil)))
+      ;; The plain send follows the setting.
+      (with-temp-buffer
+        (agent-shell-viewport-edit-mode)
+        (insert "my prompt")
+        (agent-shell-viewport-compose-send t)
+        (should (eq taken 'queued)))
+      ;; The override takes the other one.
+      (setq taken nil)
+      (with-temp-buffer
+        (agent-shell-viewport-edit-mode)
+        (insert "my prompt")
+        (agent-shell-viewport-compose-send-override t)
+        (should (eq taken 'steered)))
+      ;; A draft that named its own delivery keeps it.
+      (setq taken nil)
+      (with-temp-buffer
+        (agent-shell-viewport-edit-mode)
+        (setq agent-shell-viewport--compose-disposition 'queue)
+        (insert "my prompt")
+        (agent-shell-viewport-compose-send-override t)
+        (should (eq taken 'queued))))))
 
 (ert-deftest agent-shell--format-diff-as-text-test ()
   "Test `agent-shell--format-diff-as-text' function."
@@ -2325,12 +3306,14 @@ An agent asked about `<shell-maker-end-of-prompt>' writes those
 characters back without the `shell-maker--marker' property, and reading
 them as the delimiter would report the response starting mid-sentence."
   (with-temp-buffer
-    (insert "Claude> ask\nplain <shell-maker-end-of-prompt> text\n")
+    (insert (propertize "Claude> " 'font-lock-face 'comint-highlight-prompt)
+            "ask\nplain <shell-maker-end-of-prompt> text\n")
     (cl-letf (((symbol-function 'shell-maker--prompt-begin-position)
                (lambda () (point-min))))
       (should-not (agent-shell--shell-response-start))))
   (with-temp-buffer
-    (insert "Claude> ask\n"
+    (insert (propertize "Claude> " 'font-lock-face 'comint-highlight-prompt)
+            "ask\n"
             (propertize "<shell-maker-end-of-prompt>" 'shell-maker--marker t)
             "\nthe reply\n")
     (cl-letf (((symbol-function 'shell-maker--prompt-begin-position)
@@ -4529,7 +5512,7 @@ requires interactive authorization."
                 (with-current-buffer shell-buffer
                   (agent-shell--emit-event :event 'session-selected))
                 (should (equal (plist-get show-buffer-args :shell-buffer) shell-buffer))
-                (should (equal (plist-get show-buffer-args :append)
+                (should (equal (plist-get show-buffer-args :context)
                                "context from source"))))
           (kill-buffer shell-buffer))))))
 
@@ -4565,7 +5548,9 @@ so the command must not append a second time."
                          (lambda (&rest _) nil))
                         ((symbol-function 'agent-shell-viewport--show-buffer)
                          (lambda (&rest args)
-                           (push (plist-get args :append) appends))))
+                           (push (or (plist-get args :append)
+                                     (plist-get args :context))
+                                 appends))))
                 (with-current-buffer source-buffer
                   (agent-shell-send-dwim '(16)))
                 (should (equal appends '("context from source")))))
@@ -4594,6 +5579,252 @@ so the command must not append a second time."
                 (agent-shell-send-dwim))
               (should (equal appends '("context from source"))))
           (kill-buffer shell-buffer))))))
+
+(ert-deftest agent-shell-prompt-queue-dwim-prefills-context-test ()
+  "Test `agent-shell-prompt-queue-dwim' prefills context before queueing."
+  (with-temp-buffer
+    (let ((source-buffer (current-buffer))
+          (shell-buffer (generate-new-buffer " *agent-shell shell*"))
+          (agent-shell-prefer-viewport-interaction nil)
+          read-args
+          queued-prompt
+          queued-disposition
+          queued-buffer)
+      (unwind-protect
+          (cl-letf (((symbol-function 'agent-shell--shell-buffer)
+                     (lambda (&rest _) shell-buffer))
+                    ((symbol-function 'agent-shell--state)
+                     (lambda ()
+                       (if (eq (current-buffer) shell-buffer)
+                           '((:agent-config . ((:shell-prompt . "Enqueue prompt: "))))
+                         (error "Processed outside shell: %s" major-mode))))
+                    ((symbol-function 'agent-shell--context)
+                     (lambda (&key shell-buffer)
+                       (ignore shell-buffer)
+                       (when (eq (current-buffer) source-buffer)
+                         "context from source")))
+                    ((symbol-function 'read-string)
+                     (lambda (prompt &optional initial-input _history _default-value _inherit-input-method)
+                       (setq read-args (list prompt initial-input))
+                       (concat initial-input "\nextra prompt")))
+                    ((symbol-function 'agent-shell--prompt-send)
+                     (cl-function
+                      (lambda (&key prompt disposition &allow-other-keys)
+                        (setq queued-prompt prompt
+                              queued-disposition disposition
+                              queued-buffer (current-buffer))))))
+            (agent-shell-prompt-queue-dwim)
+            (should (equal read-args '("Enqueue prompt: " "context from source\n\n")))
+            (should (equal queued-prompt "context from source\n\n\nextra prompt"))
+            ;; Named its behavior, so it queues whatever the setting says.
+            (should (eq queued-disposition 'queue))
+            (should (eq queued-buffer shell-buffer)))
+        (kill-buffer shell-buffer)))))
+
+(ert-deftest agent-shell-prompt-queue-dwim-sends-immediately-when-idle-test ()
+  "Test `agent-shell-prompt-queue-dwim' sends immediately when shell is idle."
+  (with-temp-buffer
+    (let ((source-buffer (current-buffer))
+          (shell-buffer (generate-new-buffer " *agent-shell shell*"))
+          (agent-shell-prefer-viewport-interaction nil)
+          inserted-args)
+      (unwind-protect
+          (cl-letf (((symbol-function 'agent-shell--shell-buffer)
+                     (lambda (&rest _) shell-buffer))
+                    ((symbol-function 'agent-shell--state)
+                     (lambda ()
+                       (if (eq (current-buffer) shell-buffer)
+                           '((:agent-config . ((:shell-prompt . "Enqueue prompt: "))))
+                         (error "Processed outside shell: %s" major-mode))))
+                    ((symbol-function 'agent-shell--context)
+                     (lambda (&key shell-buffer)
+                       (ignore shell-buffer)
+                       (when (eq (current-buffer) source-buffer)
+                         "context from source")))
+                    ((symbol-function 'read-string)
+                     (lambda (&rest _)
+                       "final prompt"))
+                    ((symbol-function 'shell-maker-busy)
+                     (lambda ()
+                       nil))
+                    ((symbol-function 'agent-shell--insert-to-shell-buffer)
+                     (lambda (&rest args)
+                       (setq inserted-args (cons (current-buffer) args)))))
+            (agent-shell-prompt-queue-dwim)
+            (should (eq (car inserted-args) shell-buffer))
+            (should (equal (plist-get (cdr inserted-args) :text) "final prompt"))
+            (should (plist-get (cdr inserted-args) :submit))
+            (should (plist-get (cdr inserted-args) :no-focus)))
+        (kill-buffer shell-buffer)))))
+
+(ert-deftest agent-shell-prompt-queue-dwim-enqueues-when-busy-test ()
+  "Test `agent-shell-prompt-queue-dwim' enqueues when shell is busy."
+  (with-temp-buffer
+    (let ((source-buffer (current-buffer))
+          (shell-buffer (generate-new-buffer " *agent-shell shell*"))
+          (agent-shell-prefer-viewport-interaction nil)
+          enqueued-args)
+      (unwind-protect
+          (cl-letf (((symbol-function 'agent-shell--shell-buffer)
+                     (lambda (&rest _) shell-buffer))
+                    ((symbol-function 'agent-shell--state)
+                     (lambda ()
+                       (if (eq (current-buffer) shell-buffer)
+                           '((:agent-config . ((:shell-prompt . "Enqueue prompt: "))))
+                         (error "Processed outside shell: %s" major-mode))))
+                    ((symbol-function 'agent-shell--context)
+                     (lambda (&key shell-buffer)
+                       (ignore shell-buffer)
+                       (when (eq (current-buffer) source-buffer)
+                         "context from source")))
+                    ((symbol-function 'read-string)
+                     (lambda (&rest _)
+                       "final prompt"))
+                    ((symbol-function 'shell-maker-busy)
+                     (lambda ()
+                       t))
+                    ((symbol-function 'agent-shell--prompt-queue-enqueue)
+                     (lambda (&rest args)
+                       (setq enqueued-args (cons (current-buffer) args)))))
+            (agent-shell-prompt-queue-dwim)
+            (should (eq (car enqueued-args) shell-buffer))
+            (should (equal (plist-get (cdr enqueued-args) :prompt) "final prompt")))
+        (kill-buffer shell-buffer)))))
+
+(ert-deftest agent-shell-prompt-queue-dwim-prompts-for-existing-shell-test ()
+  "Test `agent-shell-prompt-queue-dwim' prompts for an existing shell with prefix."
+  (with-temp-buffer
+    (let ((source-buffer (current-buffer))
+          (shell-buffer-a (generate-new-buffer " *agent-shell a*"))
+          (shell-buffer-b (generate-new-buffer " *agent-shell b*"))
+          (agent-shell-prefer-viewport-interaction nil)
+          completion-choices
+          queued-buffer)
+      (unwind-protect
+          (cl-letf (((symbol-function 'agent-shell-buffers)
+                     (lambda ()
+                       (list shell-buffer-a shell-buffer-b)))
+                    ((symbol-function 'agent-shell--state)
+                     (lambda ()
+                       (if (memq (current-buffer) (list shell-buffer-a shell-buffer-b))
+                           '((:agent-config . ((:shell-prompt . "Enqueue prompt: "))))
+                         (error "Processed outside shell: %s" major-mode))))
+                    ((symbol-function 'agent-shell--context)
+                     (lambda (&key shell-buffer)
+                       (when (eq (current-buffer) source-buffer)
+                         (format "context for %s" (buffer-name shell-buffer)))))
+                    ((symbol-function 'completing-read)
+                     (lambda (_prompt choices &rest _)
+                       (setq completion-choices choices)
+                       (buffer-name shell-buffer-b)))
+                    ((symbol-function 'read-string)
+                     (lambda (&rest _)
+                       "final prompt"))
+                    ((symbol-function 'agent-shell--prompt-send)
+                     (lambda (&rest _)
+                       (setq queued-buffer (current-buffer)))))
+            (agent-shell-prompt-queue-dwim '(4))
+            (should (equal completion-choices
+                           (list (buffer-name shell-buffer-a)
+                                 (buffer-name shell-buffer-b))))
+            (should (eq queued-buffer shell-buffer-b)))
+        (kill-buffer shell-buffer-a)
+        (kill-buffer shell-buffer-b)))))
+
+(ert-deftest agent-shell-prompt-queue-dwim-errors-when-no-shell-exists-test ()
+  "Test `agent-shell-prompt-queue-dwim' errors instead of creating a shell."
+  (cl-letf (((symbol-function 'agent-shell--shell-buffer)
+             (lambda (&rest _)
+               (user-error "No agent shell buffers available for current project"))))
+    (should-error (agent-shell-prompt-queue-dwim)
+                  :type 'user-error)))
+
+(ert-deftest agent-shell-prompt-queue-dwim-uses-viewport-compose-when-preferred-test ()
+  "Test `agent-shell-prompt-queue-dwim' opens viewport compose when preferred."
+  (with-temp-buffer
+    (let ((source-buffer (current-buffer))
+          (shell-buffer (generate-new-buffer " *test-shell*"))
+          (agent-shell-prefer-viewport-interaction t)
+          displayed-buffer
+          viewport-content)
+      (unwind-protect
+          (cl-letf (((symbol-function 'agent-shell--shell-buffer)
+                     (lambda (&rest _) shell-buffer))
+                    ((symbol-function 'agent-shell--context)
+                     (lambda (&key shell-buffer)
+                       (ignore shell-buffer)
+                       (when (eq (current-buffer) source-buffer)
+                         "context from source")))
+                    ((symbol-function 'agent-shell-viewport--update-header)
+                     (lambda () nil))
+                    ((symbol-function 'agent-shell-viewport--initialize)
+                     (lambda (&rest _) (erase-buffer)))
+                    ((symbol-function 'agent-shell--display-buffer)
+                     (lambda (buf) (setq displayed-buffer buf) (set-buffer buf))))
+            (with-current-buffer shell-buffer
+              (setq-local agent-shell--state
+                          (list (cons :session (list (cons :id "session-1"))))))
+            (agent-shell-prompt-queue-dwim)
+            (should displayed-buffer)
+            (with-current-buffer displayed-buffer
+              (setq viewport-content (buffer-string)))
+            (should (equal (string-trim viewport-content) "context from source")))
+        (kill-buffer shell-buffer)
+        (when-let ((vp (get-buffer " *test-shell* [viewport]")))
+          (kill-buffer vp))))))
+
+(ert-deftest agent-shell-prompt-queue-dwim-restores-compose-snapshot-test ()
+  "Test `agent-shell-prompt-queue-dwim' restores a preserved compose draft.
+
+A draft is snapshotted when the viewport leaves edit mode (see
+`agent-shell-viewport--compose-snapshot').  Entering compose to queue a
+prompt must restore it, like every other compose entry point does, rather
+than wiping the buffer and leaving the snapshot set for a later restore to
+splice back in."
+  (with-temp-buffer
+    (let ((source-buffer (current-buffer))
+          (shell-buffer (generate-new-buffer " *test-shell*"))
+          (agent-shell-prefer-viewport-interaction t)
+          displayed-buffer
+          viewport-content
+          leftover-snapshot)
+      (unwind-protect
+          (cl-letf (((symbol-function 'agent-shell--shell-buffer)
+                     (lambda (&rest _) shell-buffer))
+                    ((symbol-function 'agent-shell--context)
+                     (lambda (&key shell-buffer)
+                       (ignore shell-buffer)
+                       (when (eq (current-buffer) source-buffer)
+                         "context from source")))
+                    ((symbol-function 'agent-shell-viewport--update-header)
+                     (lambda () nil))
+                    ((symbol-function 'agent-shell-viewport--initialize)
+                     (lambda (&rest _) (erase-buffer)))
+                    ((symbol-function 'agent-shell--display-buffer)
+                     (lambda (buf) (setq displayed-buffer buf) (set-buffer buf))))
+            (with-current-buffer shell-buffer
+              (setq-local agent-shell--state
+                          (list (cons :session (list (cons :id "session-1"))))))
+            (with-current-buffer (agent-shell-viewport--buffer
+                                  :shell-buffer shell-buffer)
+              ;; Post-send state: viewport left edit mode, draft snapshotted.
+              (agent-shell-viewport-view-mode)
+              (setq agent-shell-viewport--compose-snapshot
+                    '((:content . "unsent draft") (:location . 1))))
+            (agent-shell-prompt-queue-dwim)
+            (should displayed-buffer)
+            (with-current-buffer displayed-buffer
+              (setq viewport-content (buffer-string)
+                    leftover-snapshot agent-shell-viewport--compose-snapshot))
+            (should (equal (string-trim viewport-content)
+                           "unsent draft\n\ncontext from source"))
+            (should-not leftover-snapshot))
+        (kill-buffer shell-buffer)
+        (when-let ((vp (get-buffer " *test-shell* [viewport]")))
+          (with-current-buffer vp (setq agent-shell-viewport--clean-up nil))
+          (kill-buffer vp))))))
+
+
 (ert-deftest agent-shell--on-request-emits-permission-request-event-test ()
   "Test `agent-shell--on-request' emits permission-request event."
   (let ((received-events nil)
@@ -5945,6 +7176,30 @@ A decorator returning nil or erroring leaves the request unchanged."
       (let ((agent-shell-show-session-id t))
         (should-not (agent-shell--session-id-indicator))))))
 
+(ert-deftest agent-shell--session-title-indicator-test ()
+  "Test session titles are normalized, truncated, and faced for headers."
+  (let ((state (list
+                (cons :session
+                      (list
+                       (cons :title
+                             " Investigate\n text   viewport header "))))))
+    (let ((indicator (agent-shell--session-title-indicator state)))
+      (should (equal (substring-no-properties indicator)
+                     "Investigate text viewport header"))
+      (should (eq (get-text-property 0 'font-lock-face indicator)
+                  'agent-shell-session-title)))
+    (map-put! (map-elt state :session) :title (make-string 51 ?x))
+    (should (equal (substring-no-properties
+                    (agent-shell--session-title-indicator state))
+                   (concat (make-string 47 ?x) "...")))
+    (map-put! (map-elt state :session) :title (make-string 30 ?界))
+    (let ((wide-title (substring-no-properties
+                       (agent-shell--session-title-indicator state))))
+      (should (<= (string-width wide-title) 50))
+      (should (string-suffix-p "..." wide-title)))
+    (map-put! (map-elt state :session) :title nil)
+    (should-not (agent-shell--session-title-indicator state))))
+
 (ert-deftest agent-shell-copy-session-id-test ()
   "Test `agent-shell-copy-session-id' copies ID to kill ring."
   (with-temp-buffer
@@ -6013,6 +7268,90 @@ A decorator returning nil or erroring leaves the request unchanged."
         (let ((model (agent-shell--make-header-model agent-shell--state)))
           (should (assq :session-id model))
           (should-not (map-elt model :session-id)))))))
+
+(ert-deftest agent-shell--make-header-text-includes-session-title-test ()
+  "Test `agent-shell--make-header' text mode includes the session title."
+  (with-temp-buffer
+    (setq-local agent-shell--state
+                (list
+                 (cons :agent-config
+                       (list
+                        (cons :buffer-name "Claude Code")
+                        (cons :icon-name nil)))
+                 (cons :session
+                       (list
+                        (cons :id "test-session-id")
+                        (cons :title "Investigate text viewport header")
+                        (cons :model-id nil)
+                        (cons :models nil)
+                        (cons :mode-id nil)
+                        (cons :modes nil)))))
+    (cl-letf (((symbol-function 'agent-shell--state)
+               (lambda () agent-shell--state))
+              ((symbol-function 'agent-shell--project-name)
+               (lambda () "project"))
+              ((symbol-function 'agent-shell--context-usage-indicator)
+               (lambda () nil))
+              ((symbol-function 'agent-shell--busy-indicator-frame)
+               (lambda () nil)))
+      (let ((agent-shell-header-style 'text)
+            (agent-shell-show-session-id t))
+        (should
+         (string-match-p
+          "project ➤ test-session-id ➤ Investigate text viewport header"
+          (substring-no-properties
+           (agent-shell--make-header agent-shell--state)))))
+      (map-put! (map-elt agent-shell--state :session) :title nil)
+      (let ((agent-shell-header-style 'text)
+            (agent-shell-show-session-id nil))
+        (should-not
+         (string-match-p
+          "Untitled"
+          (substring-no-properties
+           (agent-shell--make-header agent-shell--state))))))))
+
+(ert-deftest agent-shell--text-header-orders-segments-test ()
+  "Test text header segment order, model grouping and dropped Help hint."
+  (cl-letf (((symbol-function 'agent-shell--mode-line-model-menu)
+             (lambda () (make-sparse-keymap)))
+            ((symbol-function 'agent-shell--mode-line-thought-level-menu)
+             (lambda () (make-sparse-keymap)))
+            ((symbol-function 'agent-shell--mode-line-mode-menu)
+             (lambda () (make-sparse-keymap))))
+    (should
+     (equal
+      (substring-no-properties
+       (agent-shell--text-header
+        '((:position . "1/3")
+          (:status . "Edit")
+          (:buffer-name . "Claude Code")
+          (:model-name . "Sonnet 5")
+          (:thought-level-name . "think")
+          (:context-indicator . "42k/200k (21%)")
+          (:mode-name . "Accept Edits")
+          (:project-name . "project")
+          (:session-id . "test-session-id")
+          (:session-title . "Investigate text viewport header")
+          (:busy-indicator-frame . " ░")
+          (:key-hints . (((:key . "?")
+                          (:description . "Help")))))))
+      (concat " 1/3 Edit ➤ Claude Code ➤ Sonnet 5 · think · 42k/200k (21%)"
+              " ➤ Accept Edits ➤ project ➤ test-session-id"
+              " ➤ Investigate text viewport header ░")))))
+
+(ert-deftest agent-shell--text-header-omits-absent-segments-test ()
+  "Test the text header drops separators for segments it has no value for."
+  (should (equal (substring-no-properties
+                  (agent-shell--text-header
+                   '((:buffer-name . "Claude Code")
+                     (:project-name . "project"))))
+                 " Claude Code ➤ project"))
+  (should (equal (substring-no-properties
+                  (agent-shell--text-header
+                   '((:buffer-name . "Claude Code")
+                     (:context-indicator . "42k/200k (21%)")
+                     (:project-name . "project"))))
+                 " Claude Code ➤ 42k/200k (21%) ➤ project")))
 
 (ert-deftest agent-shell--make-header-text-includes-session-id-test ()
   "Test `agent-shell--make-header' text mode includes session ID."
@@ -6682,6 +8021,960 @@ taller than a line."
             (should (equal (image-property image :scale) 1))))
       (delete-file icon-file))))
 
+(ert-deftest agent-shell-viewport-next-page-allows-busy-history-navigation-test ()
+  "Test `agent-shell-viewport-next-page' allows history navigation while busy."
+  (let ((shell-buffer (generate-new-buffer " *agent-shell shell*"))
+        (viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
+        (latest-prompt-begin nil)
+        (initialized nil)
+        (updated-header nil))
+    (unwind-protect
+        (progn
+          (with-current-buffer shell-buffer
+            (insert "older prompt\n\nlatest prompt\n")
+            (goto-char (point-min))
+            (forward-line 2)
+            (setq latest-prompt-begin (point))
+            (goto-char (point-max)))
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                       (lambda () nil)))
+              (agent-shell-viewport-view-mode)))
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--busy-p)
+                       (lambda (&rest _) t))
+                      ((symbol-function 'agent-shell-viewport--shell-buffer)
+                       (lambda (&rest _) shell-buffer))
+                      ((symbol-function 'agent-shell-viewport--position)
+                       (lambda (&rest _) '((:current . 2) (:total . 2))))
+                      ((symbol-function 'agent-shell--turn-at-index)
+                       (lambda (index)
+                         (should (equal index 1))
+                         (list (cons :prompt "older prompt")
+                               (cons :response "older response")
+                               (cons :position latest-prompt-begin))))
+                      ((symbol-function 'agent-shell-viewport--initialize)
+                       (lambda (&rest args)
+                         (setq initialized args)
+                         (agent-shell-viewport--update-header)))
+                      ((symbol-function 'agent-shell-viewport--update-header)
+                       (lambda ()
+                         (setq updated-header t))))
+              (should (equal (agent-shell-viewport-next-page :backwards t)
+                             '("older prompt" . "older response")))
+              (should (equal initialized
+                             '(:prompt "older prompt"
+                               :response "older response")))
+              (should updated-header)
+              (should (equal agent-shell-viewport--page-cursor
+                             `((:index . 1) (:point . ,(point))))))))
+      (kill-buffer viewport-buffer)
+      (kill-buffer shell-buffer))))
+
+(ert-deftest agent-shell-viewport-next-page-forward-stops-at-last-page-test ()
+  "Test `agent-shell-viewport-next-page' stops at the last page.
+
+Paging forward never enters compose: a repeated key would otherwise land
+in the draft and type into it."
+  (let ((result (agent-shell-viewport-tests--with-pages
+                 4 4 (lambda ()
+                        (should (equal (cadr (should-error
+                                              (agent-shell-viewport-next-page)
+                                              :type 'user-error))
+                                       "Last page"))))))
+    (should-not (map-elt result :entered-compose))
+    (should-not (map-elt result :index))))
+
+(ert-deftest agent-shell-viewport-next-item-stays-at-end-of-last-page-test ()
+  "Test `agent-shell-viewport-next-item' at the end of the last page stays put.
+
+It falls through to the next page when it runs out of items, which must
+not carry it into compose."
+  (let ((result (agent-shell-viewport-tests--with-pages
+                 4 4 (lambda ()
+                        (goto-char (point-max))
+                        (agent-shell-viewport-next-item)
+                        (should (eobp))))))
+    (should-not (map-elt result :entered-compose))))
+
+(ert-deftest agent-shell-viewport-next-page-from-compose-errors-test ()
+  "Test `agent-shell-viewport-next-page' signals a user-error from compose.
+
+The compose page is the terminal page on the forward axis -- there is
+nothing to page forward to."
+  (let ((viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]")))
+    (unwind-protect
+        (progn
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                       (lambda () nil)))
+              (agent-shell-viewport-edit-mode)))
+          (with-current-buffer viewport-buffer
+            (should-error (agent-shell-viewport-next-page)
+                           :type 'user-error)))
+      (kill-buffer viewport-buffer))))
+
+(ert-deftest agent-shell-viewport-previous-page-first-page-error-test ()
+  "Test `agent-shell-viewport-previous-page' signals a user-error at the first page."
+  (let ((viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]")))
+    (unwind-protect
+        (progn
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                       (lambda () nil)))
+              (agent-shell-viewport-view-mode)))
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--position)
+                       (lambda (&rest _) '((:current . 1) (:total . 3)))))
+              (should-error (agent-shell-viewport-previous-page) :type 'user-error))))
+      (kill-buffer viewport-buffer))))
+
+(defun agent-shell-viewport-tests--with-pages (current total body)
+  "Run BODY in a view-mode viewport starting at page CURRENT of TOTAL.
+BODY is called with no arguments.  History entries are named
+\"page one\", \"page two\", ...  Navigating updates the stubbed position
+the way real navigation does, so BODY can page more than once.  Returns
+an alist of :index (the page `agent-shell--turn-at-index' was asked for
+last), :initialized (the keyword plist passed to
+`agent-shell-viewport--initialize'), :cursor (the resulting
+`agent-shell-viewport--page-cursor') and :entered-compose (whether the
+compose page was opened)."
+  (let ((shell-buffer (generate-new-buffer " *agent-shell shell*"))
+        (viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
+        (requested-index nil)
+        (initialized nil)
+        (entered-compose nil)
+        (pages '(("page one" . "one")
+                 ("page two" . "two")
+                 ("page three" . "three")
+                 ("page four" . "four"))))
+    (unwind-protect
+        (progn
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                       (lambda () nil)))
+              (agent-shell-viewport-view-mode)))
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--busy-p)
+                       (lambda (&rest _) nil))
+                      ((symbol-function 'agent-shell-viewport--shell-buffer)
+                       (lambda (&rest _) shell-buffer))
+                      ((symbol-function 'agent-shell-viewport--position)
+                       (lambda (&rest _) `((:current . ,current) (:total . ,total))))
+                      ((symbol-function 'agent-shell--turn-at-index)
+                       (lambda (index)
+                         (setq requested-index index)
+                         ;; Landing on a page is what moves the position.
+                         (setq current index)
+                         (let ((page (nth (1- index) pages)))
+                           (list (cons :prompt (car page))
+                                 (cons :response (cdr page))
+                                 (cons :position 1)))))
+                      ((symbol-function 'agent-shell-viewport-edit-mode)
+                       (lambda () (setq entered-compose t)))
+                      ((symbol-function 'agent-shell-viewport--initialize)
+                       (lambda (&rest args)
+                         (setq initialized args)))
+                      ((symbol-function 'agent-shell-viewport--update-header)
+                       (lambda () nil)))
+              (funcall body)
+              `((:index . ,requested-index)
+                (:initialized . ,initialized)
+                (:cursor . ,agent-shell-viewport--page-cursor)
+                (:entered-compose . ,entered-compose)))))
+      (kill-buffer viewport-buffer)
+      (kill-buffer shell-buffer))))
+
+(ert-deftest agent-shell-viewport-next-page-jumps-n-pages-test ()
+  "Test `agent-shell-viewport-next-page' jumps N pages.
+
+On page 1 of 4, N=2 shows page 3.  A numeric prefix argument is the
+same N."
+  (let ((result (agent-shell-viewport-tests--with-pages
+                 1 4 (lambda () (agent-shell-viewport-next-page :n 2)))))
+    (should (equal (map-elt result :index) 3))
+    (should (equal (map-elt result :initialized)
+                   '(:prompt "page three" :response "three")))
+    (should (equal (map-elt (map-elt result :cursor) :index) 3)))
+  (let ((result (agent-shell-viewport-tests--with-pages
+                 1 4 (lambda ()
+                        (let ((current-prefix-arg 2))
+                          (call-interactively #'agent-shell-viewport-next-page))))))
+    (should (equal (map-elt result :index) 3))
+    (should (equal (map-elt (map-elt result :cursor) :index) 3))))
+
+(ert-deftest agent-shell-viewport-previous-page-jumps-n-pages-test ()
+  "Test `agent-shell-viewport-previous-page' jumps N pages.
+
+On page 4 of 4, N=2 shows page 2.  A numeric prefix argument is the
+same N."
+  (let ((result (agent-shell-viewport-tests--with-pages
+                 4 4 (lambda () (agent-shell-viewport-previous-page 2)))))
+    (should (equal (map-elt result :index) 2))
+    (should (equal (map-elt result :initialized)
+                   '(:prompt "page two" :response "two")))
+    (should (equal (map-elt (map-elt result :cursor) :index) 2)))
+  (let ((result (agent-shell-viewport-tests--with-pages
+                 4 4 (lambda ()
+                        (let ((current-prefix-arg 2))
+                          (call-interactively #'agent-shell-viewport-previous-page))))))
+    (should (equal (map-elt result :index) 2))))
+
+(ert-deftest agent-shell-viewport-next-page-n-clamps-to-last-page-test ()
+  "Test jumping forward past the last page lands on the last page.
+
+On page 2 of 4, N=3 has no fifth page, so it shows page 4 rather than
+entering compose -- an overshooting count must not land in the draft."
+  (let ((result (agent-shell-viewport-tests--with-pages
+                 2 4 (lambda () (agent-shell-viewport-next-page :n 3)))))
+    (should-not (map-elt result :entered-compose))
+    (should (equal (map-elt result :index) 4))
+    (should (equal (map-elt result :initialized)
+                   '(:prompt "page four" :response "four")))
+    (should (equal (map-elt (map-elt result :cursor) :index) 4))))
+
+(ert-deftest agent-shell-viewport-previous-page-n-clamps-to-first-page-test ()
+  "Test jumping backward past the first page lands on page 1.
+
+On page 3 of 4, N=5 has no page before 1, so it shows page 1 rather
+than erroring.  Already being on page 1 still errors (see
+`agent-shell-viewport-previous-page-first-page-error-test')."
+  (let ((result (agent-shell-viewport-tests--with-pages
+                 3 4 (lambda () (agent-shell-viewport-previous-page 5)))))
+    (should (equal (map-elt result :index) 1))
+    (should (equal (map-elt result :initialized)
+                   '(:prompt "page one" :response "one")))
+    (should (equal (map-elt (map-elt result :cursor) :index) 1))))
+
+(defun agent-shell-viewport-tests--insert-interaction (prompt response)
+  "Insert a real PROMPT/RESPONSE interaction at point, comint style.
+Return the buffer position where the prompt began."
+  (let ((prompt-start (point)))
+    (insert (propertize "Claude> " 'font-lock-face 'comint-highlight-prompt)
+            prompt
+            (propertize "<shell-maker-end-of-prompt>" 'shell-maker--marker t)
+            "\n" response "\n\n")
+    prompt-start))
+
+(defun agent-shell-viewport-tests--make-shell-buffer (interactions)
+  "Create a shell buffer with INTERACTIONS, a list of (prompt . response)."
+  (let ((buffer (generate-new-buffer " *agent-shell shell*"))
+        (last-prompt-start nil))
+    (with-current-buffer buffer
+      (comint-mode)
+      (setq-local major-mode 'agent-shell-mode)
+      (setq-local shell-maker--config
+                  (make-shell-maker-config
+                   :name "agent" :prompt "Claude> " :prompt-regexp "Claude> "))
+      (setq-local comint-use-prompt-regexp t)
+      (setq-local comint-prompt-regexp "Claude> ")
+      (dolist (interaction interactions)
+        (setq last-prompt-start
+              (agent-shell-viewport-tests--insert-interaction
+               (car interaction) (cdr interaction))))
+      ;; A live session always trails the last interaction with a fresh,
+      ;; not-yet-submitted prompt -- `shell-maker-narrow-to-prompt' (used by
+      ;; `agent-shell-viewport-view-last') needs one to find where the last
+      ;; interaction's response ends.
+      (insert (propertize "Claude> " 'font-lock-face 'comint-highlight-prompt))
+      ;; `agent-shell-goto-last-interaction' reads this real comint marker,
+      ;; normally set by `comint-send-input' as each prompt is submitted.
+      (when last-prompt-start
+        (setq comint-last-input-start (copy-marker last-prompt-start)))
+      (goto-char (point-max)))
+    buffer))
+
+(defun agent-shell-viewport-tests--leave-compose (cursor body)
+  "Run BODY on the compose page of 3 history pages with page CURSOR.
+BODY is called with no arguments after \"my draft\" is typed.  Returns
+an alist of :indexes (every page `agent-shell--turn-at-index' was asked
+for), :initialized (the last keyword plist passed to
+`agent-shell-viewport--initialize'), :mode, :point, :cursor and
+:snapshot."
+  (let ((shell-buffer (agent-shell-viewport-tests--make-shell-buffer
+                       '(("only question" . "only answer"))))
+        (viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
+        (indexes nil)
+        (initialized nil))
+    (unwind-protect
+        (with-current-buffer viewport-buffer
+          (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                     (lambda () nil))
+                    ((symbol-function 'agent-shell-viewport--shell-buffer)
+                     (lambda (&rest _) shell-buffer))
+                    ((symbol-function 'agent-shell-viewport--position)
+                     (lambda (&rest _) '((:current . 3) (:total . 3))))
+                    ((symbol-function 'agent-shell--turn-at-index)
+                     (lambda (index)
+                       (push index indexes)
+                       (list (cons :prompt (format "page %d" index))
+                             (cons :response (make-string 20 ?x))
+                             (cons :position 1))))
+                    ((symbol-function 'agent-shell-viewport--initialize)
+                     (lambda (&rest args)
+                       (setq initialized args)
+                       (let ((inhibit-read-only t))
+                         (erase-buffer)
+                         ;; Called with no arguments to clear compose.
+                         (when args
+                           (insert (plist-get args :prompt) "\n"
+                                   (plist-get args :response)))))))
+            (agent-shell-viewport-edit-mode)
+            (setq agent-shell-viewport--page-cursor cursor)
+            (insert "my draft")
+            (funcall body)
+            `((:indexes . ,(nreverse indexes))
+              (:initialized . ,initialized)
+              (:mode . ,major-mode)
+              (:point . ,(point))
+              (:cursor . ,agent-shell-viewport--page-cursor)
+              (:snapshot . ,agent-shell-viewport--compose-snapshot))))
+      (kill-buffer viewport-buffer)
+      (kill-buffer shell-buffer))))
+
+(ert-deftest agent-shell-viewport-previous-page-from-compose-returns-to-remembered-page-test ()
+  "Test `agent-shell-viewport-previous-page' returns to the recorded page.
+
+Leaving the compose page must land back where the user was reading, not
+always on the newest interaction, and must render only that page rather
+than walking back from the newest one."
+  (let ((result (agent-shell-viewport-tests--leave-compose
+                 '((:index . 2) (:point . 5))
+                 #'agent-shell-viewport-previous-page)))
+    (should (equal (map-elt result :indexes) '(2)))
+    (should (equal (plist-get (map-elt result :initialized) :prompt) "page 2"))
+    (should (eq (map-elt result :mode) 'agent-shell-viewport-view-mode))
+    (should (equal (map-elt result :point) 5))
+    (should (equal (map-elt result :cursor) '((:index . 2) (:point . 5))))
+    (should (equal (map-elt result :snapshot)
+                   '((:content . "my draft") (:location . 9))))))
+
+(ert-deftest agent-shell-viewport-previous-page-from-compose-recenters-test ()
+  "Test leaving compose recenters on the restored reading point.
+
+Re-rendering the page resets the window to its top, so without a recenter
+the restored point sits on the window's last line."
+  (let* ((recentered nil)
+         (result (cl-letf (((symbol-function 'agent-shell-viewport--recenter)
+                            (lambda () (setq recentered (point)))))
+                   (agent-shell-viewport-tests--leave-compose
+                    '((:index . 2) (:point . 5))
+                    #'agent-shell-viewport-previous-page))))
+    (should (equal (map-elt result :point) 5))
+    (should (equal recentered 5))))
+
+(defun agent-shell-viewport-tests--reenter-compose (snapshot body)
+  "Park SNAPSHOT in a view-mode viewport, call BODY, and report the result.
+Returns an alist of :mode, :content, :point, :recentered (point at the
+`agent-shell-viewport--recenter' call, or nil) and :sent (buffer text when
+`agent-shell-viewport-compose-send' was called, or nil)."
+  (let ((viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
+        (recentered nil)
+        (sent nil))
+    (unwind-protect
+        (with-current-buffer viewport-buffer
+          (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                     #'ignore)
+                    ((symbol-function 'agent-shell-viewport--position)
+                     (lambda (&rest _) nil))
+                    ((symbol-function 'agent-shell-viewport--shell-buffer)
+                     (lambda (&rest _) viewport-buffer))
+                    ((symbol-function 'agent-shell-viewport--busy-p)
+                     (lambda (&rest _) nil))
+                    ((symbol-function 'agent-shell-viewport--response)
+                     (lambda (&rest _) "the answer"))
+                    ((symbol-function 'agent-shell-viewport--initialize)
+                     (lambda (&rest _)
+                       (let ((inhibit-read-only t))
+                         (erase-buffer))))
+                    ((symbol-function 'agent-shell-viewport--recenter)
+                     (lambda () (setq recentered (point))))
+                    ((symbol-function 'agent-shell-viewport-compose-send)
+                     (lambda (&rest _) (setq sent (buffer-string)))))
+            (agent-shell-viewport-view-mode)
+            (setq agent-shell-viewport--compose-snapshot snapshot)
+            (funcall body)
+            `((:mode . ,major-mode)
+              (:content . ,(buffer-string))
+              (:point . ,(point))
+              (:recentered . ,recentered)
+              (:sent . ,sent))))
+      (with-current-buffer viewport-buffer
+        (setq agent-shell-viewport--clean-up nil))
+      (kill-buffer viewport-buffer))))
+
+(ert-deftest agent-shell-viewport-reply-restores-draft-location-test ()
+  "Test `agent-shell-viewport-reply' puts point back where the draft left it.
+
+The draft is parked with its point when compose is left, so coming back
+with nothing to insert resumes there, recentered, rather than at the end."
+  (let ((result (agent-shell-viewport-tests--reenter-compose
+                 '((:content . "first line\nsecond line") (:location . 3))
+                 #'agent-shell-viewport-reply)))
+    (should (eq (map-elt result :mode) 'agent-shell-viewport-edit-mode))
+    (should (equal (map-elt result :content) "first line\nsecond line"))
+    (should (equal (map-elt result :point) 3))
+    (should (equal (map-elt result :recentered) 3))))
+
+(ert-deftest agent-shell-viewport-quote-reply-leaves-point-after-quote-test ()
+  "Test a quoting reply leaves point after the quote, not at the parked point.
+
+Inserted text wins over the parked point, so the user types right after
+what was just added."
+  (let ((result (agent-shell-viewport-tests--reenter-compose
+                 '((:content . "my draft") (:location . 3))
+                 #'agent-shell-viewport-quote-reply)))
+    (should (string-prefix-p "my draft\n\n" (map-elt result :content)))
+    (should (string-match-p "the answer" (map-elt result :content)))
+    (should (equal (map-elt result :point) (1+ (length (map-elt result :content)))))
+    (should-not (map-elt result :recentered))))
+
+(ert-deftest agent-shell-viewport-reply-n-appends-after-restored-draft-test ()
+  "Test `agent-shell-viewport-reply-1' appends its answer at the draft's end.
+
+`agent-shell-viewport-reply' now resumes at the parked point, which may be
+mid-draft; the quick replies must still add their text at the end."
+  (let ((result (agent-shell-viewport-tests--reenter-compose
+                 '((:content . "my draft") (:location . 3))
+                 #'agent-shell-viewport-reply-1)))
+    (should (equal (map-elt result :sent) "my draft1"))))
+
+(ert-deftest agent-shell-viewport-show-buffer-point-follows-inserted-text-test ()
+  "Test `agent-shell-viewport--show-buffer' leaves point after appended text.
+
+From view mode the parked draft comes back with the text appended; in
+edit mode the text is appended to the draft.  Either way point lands on
+a blank line after what was appended, and appending again keeps one
+blank line between the two.  With nothing to insert, the
+parked point is restored and recentered.  CONTEXT on a fresh compose (no
+parked draft) leaves point at the front, to type the prompt above it,
+while APPEND on a fresh compose still leaves point after the text."
+  (dolist (case '((view-with-text :append "ctx")
+                  (view-without-text :append nil)
+                  (fresh-with-text :append "ctx")
+                  (fresh-with-context :context "ctx")
+                  (view-with-context :context "ctx")
+                  (new-with-context :context "ctx")
+                  (edit-with-text :append "ctx")
+                  (edit-after-append :append "ctx")
+                  (view-after-append :append "ctx")))
+    (let ((viewport-buffer (generate-new-buffer " *test-shell* [viewport]"))
+          (shell-buffer (generate-new-buffer " *test-shell*"))
+          (recentered nil)
+          result)
+      (unwind-protect
+          (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                     #'ignore)
+                    ((symbol-function 'agent-shell-viewport--buffer)
+                     (lambda (&rest _) viewport-buffer))
+                    ((symbol-function 'agent-shell-viewport--busy-p)
+                     (lambda (&rest _) nil))
+                    ((symbol-function 'agent-shell--context)
+                     (lambda (&rest _) nil))
+                    ((symbol-function 'agent-shell-viewport--initialize)
+                     (lambda (&rest _)
+                       (let ((inhibit-read-only t))
+                         (erase-buffer))))
+                    ((symbol-function 'agent-shell-viewport--recenter)
+                     (lambda () (setq recentered (point))))
+                    ((symbol-function 'agent-shell--display-buffer)
+                     (lambda (buf) (set-buffer buf))))
+            (with-current-buffer viewport-buffer
+              (pcase (car case)
+                ;; A new session's viewport buffer is created in edit mode.
+                ('new-with-context
+                 (agent-shell-viewport-edit-mode))
+                ('edit-with-text
+                 (agent-shell-viewport-edit-mode)
+                 (insert "my draft")
+                 (goto-char 3))
+                ;; A previous append left the draft on a blank line.
+                ('edit-after-append
+                 (agent-shell-viewport-edit-mode)
+                 (insert "my draft\n\n"))
+                ('view-after-append
+                 (agent-shell-viewport-view-mode)
+                 (setq agent-shell-viewport--compose-snapshot
+                       '((:content . "my draft\n\n") (:location . 3))))
+                (_
+                 (agent-shell-viewport-view-mode)
+                 (setq agent-shell-viewport--compose-snapshot
+                       (unless (memq (car case) '(fresh-with-text fresh-with-context))
+                         '((:content . "my draft") (:location . 3)))))))
+            (setq result (apply #'agent-shell-viewport--show-buffer
+                                (cadr case) (caddr case)
+                                (list :shell-buffer shell-buffer)))
+            (with-current-buffer viewport-buffer
+              (pcase (car case)
+                ('view-without-text
+                 (should (equal (buffer-string) "my draft"))
+                 (should (equal (point) 3))
+                 (should (equal recentered 3)))
+                ('fresh-with-text
+                 (should (equal (buffer-string) "\n\nctx\n\n"))
+                 (should (equal (point) (point-max))))
+                ((or 'fresh-with-context 'new-with-context)
+                 (should (equal (buffer-string) "\n\nctx"))
+                 (should (equal (point) (point-min))))
+                ('view-with-context
+                 (should (equal (buffer-string) "my draft\n\nctx"))
+                 (should (equal (point) (map-elt result :end)))
+                 (should (equal (point) (point-max))))
+                (_
+                 (should (equal (buffer-string) "my draft\n\nctx\n\n"))
+                 (should (equal (map-elt result :end) (- (point-max) 2)))
+                 (should (equal (point) (point-max)))))))
+        (with-current-buffer viewport-buffer
+          (setq agent-shell-viewport--clean-up nil))
+        (kill-buffer viewport-buffer)
+        (kill-buffer shell-buffer)))))
+
+(ert-deftest agent-shell-viewport--recenter-test ()
+  "Test `agent-shell-viewport--recenter' recenters the showing window on point.
+
+The window may not be selected, so its own point is moved to the buffer's
+point before recentering; a buffer shown in no window is left alone."
+  (let ((buffer (generate-new-buffer " *recenter-test*"))
+        (recentered nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'recenter)
+                   (lambda (&rest _) (setq recentered (point)))))
+          (with-current-buffer buffer
+            (insert (make-string 200 ?x))
+            (goto-char 50)
+            (agent-shell-viewport--recenter)
+            (should-not recentered))
+          (save-window-excursion
+            (set-window-buffer (selected-window) buffer)
+            (set-window-point (selected-window) 1)
+            (with-current-buffer buffer
+              (goto-char 50)
+              (agent-shell-viewport--recenter))
+            (should (equal recentered 50))
+            (should (equal (window-point (selected-window)) 50))))
+      (kill-buffer buffer))))
+
+(ert-deftest agent-shell-viewport-previous-page-from-compose-jumps-n-pages-test ()
+  "Test a prefix argument from compose steps back from the recorded page.
+
+Returning to the recorded page is the first step, so N=2 from compose
+shows the page before it -- the same as returning and pressing back once."
+  (let ((result (agent-shell-viewport-tests--leave-compose
+                 '((:index . 2) (:point . 5))
+                 (lambda ()
+                   (let ((current-prefix-arg 2))
+                     (call-interactively #'agent-shell-viewport-previous-page))))))
+    (should (equal (map-elt result :indexes) '(1)))
+    (should (equal (map-elt result :point) 1))
+    (should (equal (map-elt result :cursor) '((:index . 1) (:point . 1)))))
+  (let ((result (agent-shell-viewport-tests--leave-compose
+                 '((:index . 2) (:point . 5))
+                 (lambda () (agent-shell-viewport-previous-page 5)))))
+    (should (equal (map-elt result :indexes) '(1)))))
+
+(ert-deftest agent-shell-viewport-previous-page-from-compose-falls-back-to-last-page-test ()
+  "Test `agent-shell-viewport-previous-page' goes to the newest page absent a cursor."
+  (let ((result (agent-shell-viewport-tests--leave-compose
+                 nil #'agent-shell-viewport-previous-page)))
+    (should (equal (map-elt result :indexes) '(3)))
+    (should (equal (map-elt result :point) 1))
+    (should (eq (map-elt result :mode) 'agent-shell-viewport-view-mode))))
+
+(ert-deftest agent-shell-viewport-previous-page-from-blank-compose-parks-nothing-test ()
+  "Test leaving a blank compose page parks no draft.
+
+Parking blank text would have the next `agent-shell-viewport-reply'
+restore an empty draft at its old point instead of starting fresh."
+  (let ((result (agent-shell-viewport-tests--leave-compose
+                 '((:index . 2) (:point . 5))
+                 (lambda ()
+                   (erase-buffer)
+                   (insert "  \n")
+                   (agent-shell-viewport-previous-page)))))
+    (should (equal (map-elt result :indexes) '(2)))
+    (should-not (map-elt result :snapshot))))
+
+(ert-deftest agent-shell-viewport-compose-cancel-returns-to-remembered-page-test ()
+  "Test cancelling compose returns to the page read before composing.
+
+Cancel backs out of compose the same way `agent-shell-viewport-previous-page'
+does, so it lands on the recorded page and point rather than the newest
+page, and parks nothing since the draft was discarded."
+  (let ((agent-shell-prefer-viewport-interaction t)
+        (agent-shell-viewport-dismiss-on-send nil))
+    (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) t)))
+      (let ((result (agent-shell-viewport-tests--leave-compose
+                     '((:index . 2) (:point . 5))
+                     #'agent-shell-viewport-compose-cancel)))
+        (should (equal (map-elt result :indexes) '(2)))
+        (should (eq (map-elt result :mode) 'agent-shell-viewport-view-mode))
+        (should (equal (map-elt result :point) 5))
+        (should-not (map-elt result :snapshot)))
+      (let ((result (agent-shell-viewport-tests--leave-compose
+                     nil #'agent-shell-viewport-compose-cancel)))
+        (should (equal (map-elt result :indexes) '(3)))
+        (should (equal (map-elt result :point) 1))
+        (should-not (map-elt result :snapshot))))))
+
+(ert-deftest agent-shell-viewport-previous-page-from-compose-refuses-forward-test ()
+  "Test a negative N from compose errors: there is no page after compose."
+  (let ((result (agent-shell-viewport-tests--leave-compose
+                 '((:index . 2) (:point . 5))
+                 (lambda ()
+                   (should-error (agent-shell-viewport-previous-page -1)
+                                 :type 'user-error)))))
+    (should-not (map-elt result :indexes))
+    (should (eq (map-elt result :mode) 'agent-shell-viewport-edit-mode))))
+
+(ert-deftest agent-shell-goto-last-interaction-past-steered-prompt-test ()
+  "Test `agent-shell-goto-last-interaction' lands on the newest turn's prompt.
+
+A steered prompt is an exchange of its own to the shell but part of the
+turn it joined to the viewport (see `agent-shell--turns'), so the newest
+page starts at the prompt the user submitted, not at the steer.  Landing
+on the steer instead would have `agent-shell-interaction-at-point' read
+that same turn, but leave the shell's point where paging reads it as the
+newest exchange rather than the newest turn."
+  (let ((shell-buffer (agent-shell-viewport-tests--make-shell-buffer
+                       '(("first" . "one")
+                         ("second" . "two")
+                         ("[steer] third" . "three"))))
+        second-start)
+    (unwind-protect
+        (with-current-buffer shell-buffer
+          (goto-char (point-min))
+          (search-forward "Claude> second")
+          (setq second-start (match-beginning 0))
+          (search-forward "Claude> [steer] third")
+          (put-text-property (match-beginning 0) (+ (match-beginning 0) (length "Claude> "))
+                             'agent-shell-steered-prompt t)
+          (setq comint-last-input-start (copy-marker second-start))
+          (goto-char (point-max))
+          (cl-letf (((symbol-function 'agent-shell--shell-buffer)
+                     (lambda (&rest _) shell-buffer)))
+            (agent-shell-goto-last-interaction))
+          (should (equal (point) second-start))
+          (should (equal (agent-shell--turn-position)
+                         '((:current . 2) (:total . 2))))
+          ;; The shell itself still counts the steer.
+          (should (equal (shell-maker-history-position)
+                         '((:current . 2) (:total . 3)))))
+      (kill-buffer shell-buffer))))
+
+(ert-deftest agent-shell-viewport-previous-page-from-compose-requires-history-test ()
+  "Test `agent-shell-viewport-previous-page' errors from compose with no history."
+  (let ((shell-buffer (agent-shell-viewport-tests--make-shell-buffer nil))
+        (viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]")))
+    (unwind-protect
+        (with-current-buffer viewport-buffer
+          (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                     (lambda () nil)))
+            (agent-shell-viewport-edit-mode)
+            (should-error (agent-shell-viewport-previous-page) :type 'user-error)))
+      (kill-buffer viewport-buffer)
+      (kill-buffer shell-buffer))))
+
+(ert-deftest agent-shell-viewport--update-header-position-label-blank-on-compose-page-test ()
+  "Test the header omits a page count on the compose page.
+
+`status' already renders \"Edit\" there, and there's only one compose
+page to disambiguate, so a position label would just repeat it."
+  (let ((shell-buffer (generate-new-buffer " *agent-shell shell*"))
+        (viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
+        (captured-position 'unset))
+    (unwind-protect
+        (progn
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                       (lambda () nil)))
+              (agent-shell-viewport-edit-mode)))
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--shell-buffer)
+                       (lambda (&rest _) shell-buffer))
+                      ((symbol-function 'agent-shell--make-header-model)
+                       (lambda (_state &rest args)
+                         (setq captured-position (plist-get args :position))
+                         nil))
+                      ((symbol-function 'agent-shell--render-header-model)
+                       (lambda (_model) ""))
+                      ((symbol-function 'agent-shell--state) (lambda () nil)))
+              (agent-shell-viewport--update-header)
+              (should-not captured-position))))
+      (kill-buffer viewport-buffer)
+      (kill-buffer shell-buffer))))
+
+(ert-deftest agent-shell-viewport--update-header-cache-enabled-reuses-model-test ()
+  "Test a cached header update reuses the last model but not its position.
+
+Heartbeat ticks pass CACHE-ENABLED, so the header model is not rebuilt
+on every beat.  The page position still streams in per tick, and a
+change of mode, busy state or the shell's own header model rebuilds."
+  (let ((shell-buffer (generate-new-buffer " *agent-shell shell*"))
+        (viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
+        (builds 0)
+        (busy t)
+        (position '((:current . 1) (:total . 1))))
+    (unwind-protect
+        (progn
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                       (lambda (&rest _) nil)))
+              (agent-shell-viewport-view-mode)))
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--shell-buffer)
+                       (lambda (&rest _) shell-buffer))
+                      ((symbol-function 'agent-shell-viewport--position)
+                       (lambda (&rest _) position))
+                      ((symbol-function 'agent-shell-viewport--busy-p)
+                       (lambda (&rest _) busy))
+                      ((symbol-function 'agent-shell--busy-indicator-frame)
+                       (lambda () "*"))
+                      ((symbol-function 'agent-shell--prompt-steerable-p)
+                       (lambda () nil))
+                      ((symbol-function 'agent-shell--make-header-model)
+                       (lambda (_state &rest args)
+                         (setq builds (1+ builds))
+                         `((:position . ,(plist-get args :position))
+                           (:status . ,(plist-get args :status))
+                           (:busy-indicator-frame . "*"))))
+                      ((symbol-function 'agent-shell--render-header-model)
+                       (lambda (model)
+                         (format "%s %s"
+                                 (map-elt model :position)
+                                 (map-elt model :status))))
+                      ((symbol-function 'agent-shell--state) (lambda () nil)))
+              (agent-shell-viewport--update-header)
+              (should (= builds 1))
+              (should (equal header-line-format "1/1 Busy"))
+              ;; A tick reuses the model, yet shows the new page count.
+              (setq position '((:current . 2) (:total . 2)))
+              (agent-shell-viewport--update-header :cache-enabled t)
+              (should (= builds 1))
+              (should (equal header-line-format "2/2 Busy"))
+              ;; A full update always rebuilds.
+              (agent-shell-viewport--update-header)
+              (should (= builds 2))
+              ;; So does a tick after the shell rebuilt its own header
+              ;; model (e.g. on a usage update).
+              (with-current-buffer shell-buffer
+                (setq-local agent-shell--header-last-model '((:width . 1))))
+              (agent-shell-viewport--update-header :cache-enabled t)
+              (should (= builds 3))
+              (agent-shell-viewport--update-header :cache-enabled t)
+              (should (= builds 3))
+              ;; And a tick whose busy state changed, which drives the
+              ;; status and key hints.
+              (setq busy nil)
+              (agent-shell-viewport--update-header :cache-enabled t)
+              (should (= builds 4))
+              (should (equal header-line-format "2/2 View")))))
+      (kill-buffer viewport-buffer)
+      (kill-buffer shell-buffer))))
+
+(ert-deftest agent-shell--make-heartbeat-handler-caches-viewport-busy-ticks-test ()
+  "A busy tick updates the viewport header from its cached model.
+Starting and ending ticks take the full path."
+  (let ((shell-buffer (generate-new-buffer "*agent-shell-heartbeat-test*"))
+        (viewport-buffer (generate-new-buffer "*agent-shell-heartbeat-test* [viewport]"))
+        (frame nil)
+        (calls nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell--busy-indicator-frame)
+                   (lambda () frame))
+                  ((symbol-function 'agent-shell-viewport--buffer)
+                   (lambda (&rest _) viewport-buffer))
+                  ((symbol-function 'get-buffer-window)
+                   (lambda (buffer &rest _) (eq buffer viewport-buffer)))
+                  ((symbol-function 'agent-shell--update-header-and-mode-line)
+                   (lambda (&rest _)))
+                  ((symbol-function 'agent-shell-viewport--update-header)
+                   (lambda (&rest args) (push args calls))))
+          (let ((handler (agent-shell--make-heartbeat-handler shell-buffer))
+                (agent-shell-chat-mode nil))
+            (funcall handler nil 'started)
+            (setq frame " busy")
+            (funcall handler nil 'busy)
+            (setq frame nil)
+            (funcall handler nil 'ended)
+            (should (equal (reverse calls)
+                           '((:cache-enabled nil)
+                             (:cache-enabled t)
+                             (:cache-enabled nil))))))
+      (kill-buffer viewport-buffer)
+      (kill-buffer shell-buffer))))
+
+(ert-deftest agent-shell-viewport-view-mode-enables-syntax-properties-test ()
+  "View mode should honour the `syntax-table' property rendered code blocks carry.
+
+Without `parse-sexp-lookup-properties', a block's language syntax
+table is ignored and sexp commands parse the body with `text-mode'
+syntax."
+  (let ((viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]")))
+    (unwind-protect
+        (with-current-buffer viewport-buffer
+          (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                     (lambda () nil)))
+            (agent-shell-viewport-view-mode))
+          (should parse-sexp-lookup-properties))
+      (kill-buffer viewport-buffer))))
+
+(ert-deftest agent-shell-viewport-showing-latest-reads-history-position-alist-test ()
+  "Test `agent-shell-viewport--showing-latest-p' reads history position alists."
+  (let ((viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]")))
+    (unwind-protect
+        (with-current-buffer viewport-buffer
+          (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                     (lambda () nil)))
+            (agent-shell-viewport-view-mode))
+          (cl-letf (((symbol-function 'agent-shell-viewport--position)
+                     (lambda (&rest _)
+                       '((:current . 2) (:total . 2)))))
+            (should (agent-shell-viewport--showing-latest-p))))
+      (kill-buffer viewport-buffer))))
+
+(ert-deftest agent-shell--update-text-skips-history-viewport-test ()
+  "Test `agent-shell--update-text' skips viewport mirroring for older history."
+  (let (;; Neither buffer holds a live prompt, and where the shell writes
+        ;; is not under test: only whether the viewport is written to at
+        ;; all.
+        (agent-shell-persistent-prompt-enabled nil)
+        (shell-buffer (generate-new-buffer " *agent-shell shell*"))
+        (viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
+        (viewport-calls 0)
+        (shell-calls 0)
+        (original-derived-mode-p (symbol-function 'derived-mode-p)))
+    (unwind-protect
+        (progn
+          (with-current-buffer shell-buffer
+            (setq-local comint-last-output-start (make-marker))
+            (setq-local comint-use-prompt-regexp t))
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                       (lambda () nil)))
+              (agent-shell-viewport-view-mode)))
+          (cl-letf (((symbol-function 'agent-shell-viewport--buffer)
+                     (lambda (&rest _) viewport-buffer))
+                    ((symbol-function 'agent-shell-viewport--position)
+                     (lambda (&rest _)
+                       '((:current . 1) (:total . 2))))
+                    ((symbol-function 'derived-mode-p)
+                     (lambda (&rest modes)
+                       (cond ((eq (current-buffer) shell-buffer)
+                              (memq 'agent-shell-mode modes))
+                             ((eq (current-buffer) viewport-buffer)
+                              (memq 'agent-shell-viewport-view-mode modes))
+                             (t
+                              (apply original-derived-mode-p modes)))))
+                    ((symbol-function 'agent-shell-ui-update-text)
+                     (lambda (&rest _)
+                       (if (eq (current-buffer) viewport-buffer)
+                           (cl-incf viewport-calls)
+                         (cl-incf shell-calls))
+                       nil)))
+            (with-current-buffer shell-buffer
+              (agent-shell--update-text
+               :state `((:buffer . ,shell-buffer)
+                        (:request-count . 7))
+               :block-id "chunk"
+               :text "partial response"
+               :append t))
+            (should (= viewport-calls 0))
+            (should (= shell-calls 1))))
+      (kill-buffer viewport-buffer)
+      (kill-buffer shell-buffer))))
+
+(ert-deftest agent-shell--update-fragment-skips-history-viewport-test ()
+  "Test `agent-shell--update-fragment' skips viewport mirroring for older history."
+  (let (;; Neither buffer holds a live prompt, and where the shell writes
+        ;; is not under test: only whether the viewport is written to at
+        ;; all.
+        (agent-shell-persistent-prompt-enabled nil)
+        (shell-buffer (generate-new-buffer " *agent-shell shell*"))
+        (viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
+        (viewport-calls 0)
+        (shell-calls 0)
+        (original-derived-mode-p (symbol-function 'derived-mode-p)))
+    (unwind-protect
+        (progn
+          (with-current-buffer shell-buffer
+            (setq-local comint-last-output-start (make-marker))
+            (setq-local comint-use-prompt-regexp t))
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                       (lambda () nil)))
+              (agent-shell-viewport-view-mode)))
+          (cl-letf (((symbol-function 'agent-shell-viewport--buffer)
+                     (lambda (&rest _) viewport-buffer))
+                    ((symbol-function 'agent-shell-viewport--position)
+                     (lambda (&rest _)
+                       '((:current . 1) (:total . 2))))
+                    ((symbol-function 'derived-mode-p)
+                     (lambda (&rest modes)
+                       (cond ((eq (current-buffer) shell-buffer)
+                              (memq 'agent-shell-mode modes))
+                             ((eq (current-buffer) viewport-buffer)
+                              (memq 'agent-shell-viewport-view-mode modes))
+                             (t
+                              (apply original-derived-mode-p modes)))))
+                    ((symbol-function 'agent-shell-ui-update-fragment)
+                     (lambda (&rest _)
+                       (if (eq (current-buffer) viewport-buffer)
+                           (cl-incf viewport-calls)
+                         (cl-incf shell-calls))
+                       nil)))
+            (with-current-buffer shell-buffer
+              (agent-shell--update-fragment
+               :state `((:buffer . ,shell-buffer)
+                        (:request-count . 7))
+               :block-id "tool-call"
+               :body "Running tool"
+               :append t))
+            (should (= viewport-calls 0))
+            (should (= shell-calls 1))))
+      (kill-buffer viewport-buffer)
+      (kill-buffer shell-buffer))))
+
+(ert-deftest agent-shell--delete-fragment-skips-history-viewport-test ()
+  "Test `agent-shell--delete-fragment' skips viewport mirroring for older history."
+  (let ((shell-buffer (generate-new-buffer " *agent-shell shell*"))
+        (viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
+        (viewport-calls 0)
+        (shell-calls 0)
+        (original-derived-mode-p (symbol-function 'derived-mode-p)))
+    (unwind-protect
+        (progn
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                       (lambda () nil)))
+              (agent-shell-viewport-view-mode)))
+          (cl-letf (((symbol-function 'agent-shell-viewport--buffer)
+                     (lambda (&rest _) viewport-buffer))
+                    ((symbol-function 'agent-shell-viewport--position)
+                     (lambda (&rest _)
+                       '((:current . 1) (:total . 2))))
+                    ((symbol-function 'derived-mode-p)
+                     (lambda (&rest modes)
+                       (cond ((eq (current-buffer) shell-buffer)
+                              (memq 'agent-shell-mode modes))
+                             ((eq (current-buffer) viewport-buffer)
+                              (memq 'agent-shell-viewport-view-mode modes))
+                             (t
+                              (apply original-derived-mode-p modes)))))
+                    ((symbol-function 'agent-shell-ui-delete-fragment)
+                     (lambda (&rest _)
+                       (if (eq (current-buffer) viewport-buffer)
+                           (cl-incf viewport-calls)
+                         (cl-incf shell-calls))
+                       nil)))
+            (with-current-buffer shell-buffer
+              (agent-shell--delete-fragment
+               :state `((:buffer . ,shell-buffer)
+                        (:request-count . 7))
+               :block-id "tool-call"))
+            (should (= viewport-calls 0))
+            (should (= shell-calls 1))))
+      (kill-buffer viewport-buffer)
+      (kill-buffer shell-buffer))))
 ;;; Tests for agent-shell--permission-title
 
 (ert-deftest agent-shell--permission-title-read-shows-filename-test ()
@@ -7652,13 +9945,106 @@ message."
         (should session-init-called)
         (should-not (map-elt agent-shell--state :pending-restore))))))
 
-(ert-deftest agent-shell-viewport-next-page-navigates-from-current-prompt-begin-test ()
-  "Test `agent-shell-viewport-next-page' navigates from the current prompt.
+(ert-deftest agent-shell-prompt-begin-position-terminates-on-empty-match-test ()
+  "The walk back to a real prompt always makes progress.
 
-When the shell point sits mid-interaction (e.g. after switching to the
-viewport without repositioning), navigation must start from the current
-interaction's prompt begin, otherwise a backward step lands on the
-current interaction instead of the previous one."
+`comint-prompt-regexp' can match the empty string -- comint's own default
+is \"^\" -- and `re-search-backward' then returns the position it started
+from.  Without requiring the search to move strictly backwards, a buffer
+with no prompt face walks that same position forever and hangs Emacs."
+  (with-temp-buffer
+    (insert "older prompt\n\nlatest prompt\n")
+    (goto-char (point-max))
+    (let ((latest-prompt-begin (save-excursion (goto-char (point-min))
+                                               (forward-line 2)
+                                               (point))))
+      ;; Counted rather than timed: `with-timeout' only fires while Emacs
+      ;; waits for input, which a loop that never waits does not do, so a
+      ;; regression would hang the run instead of failing this test.
+      (let ((steps 0)
+            (prompt-face-p (symbol-function 'agent-shell--prompt-face-p)))
+        (cl-letf (((symbol-function 'shell-maker--prompt-begin-position)
+                   (lambda () latest-prompt-begin))
+                  ((symbol-function 'agent-shell--prompt-face-p)
+                   (lambda (face)
+                     (when (> (setq steps (1+ steps)) 100)
+                       (ert-fail "walk did not terminate"))
+                     (funcall prompt-face-p face))))
+          ;; No prompt carries a prompt face, so there is nothing to find and
+          ;; the answer is nil -- reached, rather than looped for.
+          (should-not (agent-shell--prompt-begin-position)))))))
+
+(ert-deftest agent-shell-viewport-next-page-skips-prompt-text-in-a-response-test ()
+  "Paging skips prompt text quoted in a response.
+
+`comint-prompt-regexp' is the agent's prompt string unanchored, so a tool
+result echoing \"Claude> \" matches it.  Both directions must skip that text,
+render the adjacent real interaction, and move the shell point to its prompt."
+  (let ((shell-buffer (generate-new-buffer " *agent-shell shell*"))
+        (viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
+        (first-prompt nil)
+        (second-prompt nil))
+    (unwind-protect
+        (progn
+          (with-current-buffer shell-buffer
+            (comint-mode)
+            (setq-local major-mode 'agent-shell-mode)
+            (setq-local shell-maker--config
+                        (make-shell-maker-config
+                         :name "agent"
+                         :prompt "Claude> "
+                         :prompt-regexp "Claude> "))
+            (setq-local comint-use-prompt-regexp t)
+            (setq-local comint-prompt-regexp "Claude> ")
+            (setq first-prompt (point))
+            (insert (propertize "Claude> "
+                                'font-lock-face 'comint-highlight-prompt)
+                    "first question"
+                    (propertize "<shell-maker-end-of-prompt>"
+                                'shell-maker--marker t)
+                    "\n"
+                    "first answer\n"
+                    "   :shell-prompt \"Claude> \"\n"
+                    "more response\n\n")
+            (setq second-prompt (point))
+            (insert (propertize "Claude> "
+                                'font-lock-face 'comint-highlight-prompt)
+                    "show me the config"
+                    (propertize "<shell-maker-end-of-prompt>"
+                                'shell-maker--marker t)
+                    "\n"
+                    "second answer\n")
+            (goto-char second-prompt))
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                       (lambda () nil)))
+              (agent-shell-viewport-view-mode)))
+          (with-current-buffer viewport-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--busy-p)
+                       (lambda (&rest _) nil))
+                      ((symbol-function 'agent-shell-viewport--shell-buffer)
+                       (lambda (&rest _) shell-buffer))
+                      ((symbol-function 'agent-shell-viewport--update-header)
+                       (lambda () nil)))
+              (agent-shell-viewport--initialize
+               :prompt "show me the config<shell-maker-end-of-prompt>\n"
+               :response "second answer\n")
+              (let ((previous (agent-shell-viewport-next-page :backwards t)))
+                (should (string-match-p "first question" (car previous)))
+                (should (string-match-p "first question" (buffer-string))))
+              (with-current-buffer shell-buffer
+                (should (equal (point) first-prompt))
+                (should-not (equal (point) second-prompt)))
+              (let ((next (agent-shell-viewport-next-page)))
+                (should (string-match-p "show me the config" (car next)))
+                (should (string-match-p "show me the config" (buffer-string))))
+              (with-current-buffer shell-buffer
+                (should (equal (point) second-prompt))))))
+      (kill-buffer viewport-buffer)
+      (kill-buffer shell-buffer))))
+
+(ert-deftest agent-shell-viewport-next-page-navigates-by-history-index-test ()
+  "Test backward paging selects the preceding real prompt by history index."
   (let ((shell-buffer (generate-new-buffer " *agent-shell shell*"))
         (viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
         (navigated-from nil)
@@ -7666,10 +10052,11 @@ current interaction instead of the previous one."
     (unwind-protect
         (progn
           (with-current-buffer shell-buffer
-            (insert "line one\nprompt two line\nresponse line three\nmore content")
-            (goto-char (point-min))
-            (forward-line 1)
+            (insert "line one\n")
             (setq prompt-begin (point))
+            (insert (propertize "prompt two line"
+                                'font-lock-face 'comint-highlight-prompt)
+                    "\nresponse line three\nmore content")
             ;; Point sits mid/after the interaction, not at the prompt begin.
             (goto-char (point-max)))
           (with-current-buffer viewport-buffer
@@ -7683,14 +10070,13 @@ current interaction instead of the previous one."
                        (lambda (&rest _) shell-buffer))
                       ((symbol-function 'agent-shell-viewport--position)
                        (lambda (&rest _) '((:current . 2) (:total . 2))))
-                      ((symbol-function 'shell-maker--prompt-begin-position)
-                       (lambda () prompt-begin))
-                      ((symbol-function 'comint-previous-prompt)
-                       (lambda (&rest _) (forward-line -1)))
-                      ((symbol-function 'shell-maker-next-command-and-response)
-                       (lambda (_backwards &rest _)
-                         (setq navigated-from (point))
-                         '("prompt two" . "response")))
+                      ((symbol-function 'agent-shell--turn-at-index)
+                       (lambda (index)
+                         (should (equal index 1))
+                         (setq navigated-from prompt-begin)
+                         (list (cons :prompt "previous prompt")
+                               (cons :response "previous response")
+                               (cons :position prompt-begin))))
                       ((symbol-function 'agent-shell-viewport--initialize)
                        (lambda (&rest _) nil))
                       ((symbol-function 'agent-shell-viewport--update-header)
@@ -7699,200 +10085,6 @@ current interaction instead of the previous one."
               (should (equal navigated-from prompt-begin)))))
       (kill-buffer viewport-buffer)
       (kill-buffer shell-buffer))))
-
-(cl-defun agent-shell-viewport-tests--with-page-steps
-    (&key entries position snapshot body)
-  "Run BODY in a view-mode viewport that can step through ENTRIES.
-Each step hands out the next of ENTRIES, a list of (prompt . response),
-and returns nil once they run out, the way
-`shell-maker-next-command-and-response' does at the end of history.
-POSITION is the stubbed `agent-shell-viewport--position' alist, and
-SNAPSHOT the compose snapshot parked before BODY runs.  Returns an alist
-of :steps (how many steps were taken), :directions (the BACKWARDS
-argument each step saw), :initialized (the keyword plist passed to
-`agent-shell-viewport--initialize'), :entered-edit (whether the compose
-page was opened) and :snapshot-after (the snapshot left behind)."
-  (let ((shell-buffer (generate-new-buffer " *agent-shell shell*"))
-        (viewport-buffer (generate-new-buffer " *agent-shell shell* [viewport]"))
-        (remaining entries)
-        (directions nil)
-        (steps 0)
-        (initialized nil)
-        (entered-edit nil))
-    (unwind-protect
-        (progn
-          (with-current-buffer shell-buffer
-            (insert "page one\npage two\npage three\npage four\n")
-            ;; Mid-buffer, so the stubbed comint prompt motion below has
-            ;; somewhere to move in either direction.
-            (goto-char (point-min))
-            (forward-line 2))
-          (with-current-buffer viewport-buffer
-            (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
-                       (lambda () nil)))
-              (agent-shell-viewport-view-mode)))
-          (with-current-buffer viewport-buffer
-            (setq-local agent-shell-viewport--compose-snapshot snapshot)
-            (cl-letf (((symbol-function 'agent-shell-viewport--busy-p)
-                       (lambda (&rest _) nil))
-                      ((symbol-function 'agent-shell-viewport--shell-buffer)
-                       (lambda (&rest _) shell-buffer))
-                      ((symbol-function 'agent-shell-viewport--position)
-                       (lambda (&rest _)
-                         (or position '((:current . 2) (:total . 4)))))
-                      ((symbol-function 'shell-maker--prompt-begin-position)
-                       (lambda () (line-beginning-position)))
-                      ((symbol-function 'comint-next-prompt)
-                       (lambda (&rest _) (forward-line 1)))
-                      ((symbol-function 'comint-previous-prompt)
-                       (lambda (&rest _) (forward-line -1)))
-                      ((symbol-function 'shell-maker-next-command-and-response)
-                       (lambda (step-backwards &rest _)
-                         (push step-backwards directions)
-                         (when remaining
-                           (setq steps (1+ steps))
-                           (pop remaining))))
-                      ((symbol-function 'agent-shell-viewport-edit-mode)
-                       (lambda ()
-                         (setq entered-edit t)
-                         ;; Real edit mode makes the buffer writable, which
-                         ;; the snapshot restore below relies on.
-                         (setq-local buffer-read-only nil)))
-                      ((symbol-function 'agent-shell-viewport--initialize)
-                       (lambda (&rest args) (setq initialized args)))
-                      ((symbol-function 'agent-shell-viewport--update-header)
-                       (lambda () nil)))
-              (funcall body)
-              `((:steps . ,steps)
-                (:directions . ,(nreverse directions))
-                (:initialized . ,initialized)
-                (:entered-edit . ,entered-edit)
-                (:snapshot-after . ,agent-shell-viewport--compose-snapshot)))))
-      (kill-buffer viewport-buffer)
-      (kill-buffer shell-buffer))))
-
-(ert-deftest agent-shell-viewport-next-page-jumps-n-pages-test ()
-  "Test `agent-shell-viewport-next-page' moves N interactions.
-
-N=2 takes two forward steps and shows the interaction reached last, not
-the one after a single step."
-  (let ((result (agent-shell-viewport-tests--with-page-steps
-                 :entries '(("page three" . "three") ("page four" . "four"))
-                 :body (lambda () (agent-shell-viewport-next-page :n 2)))))
-    (should (equal (map-elt result :steps) 2))
-    (should (equal (map-elt result :directions) '(nil nil)))
-    (should (equal (map-elt result :initialized)
-                   '(:prompt "page four" :response "four")))))
-
-(ert-deftest agent-shell-viewport-previous-page-jumps-n-pages-test ()
-  "Test `agent-shell-viewport-previous-page' moves N interactions back.
-
-N=2 takes two backward steps.  A numeric prefix argument supplies the
-same N."
-  (let ((result (agent-shell-viewport-tests--with-page-steps
-                 :entries '(("page two" . "two") ("page one" . "one"))
-                 :body (lambda () (agent-shell-viewport-previous-page 2)))))
-    (should (equal (map-elt result :steps) 2))
-    (should (equal (map-elt result :directions) '(t t)))
-    (should (equal (map-elt result :initialized)
-                   '(:prompt "page one" :response "one"))))
-  (let ((result (agent-shell-viewport-tests--with-page-steps
-                 :entries '(("page two" . "two") ("page one" . "one"))
-                 :body (lambda ()
-                         (let ((current-prefix-arg 2))
-                           (call-interactively
-                            #'agent-shell-viewport-previous-page))))))
-    (should (equal (map-elt result :steps) 2))))
-
-(ert-deftest agent-shell-viewport-next-page-without-n-moves-one-page-test ()
-  "Test paging with no prefix argument still moves a single interaction."
-  (let ((result (agent-shell-viewport-tests--with-page-steps
-                 :entries '(("page three" . "three") ("page four" . "four"))
-                 :body (lambda () (agent-shell-viewport-next-page)))))
-    (should (equal (map-elt result :steps) 1))
-    (should (equal (map-elt result :initialized)
-                   '(:prompt "page three" :response "three")))))
-
-(ert-deftest agent-shell-viewport-next-page-n-stops-at-last-reachable-page-test ()
-  "Test an N larger than the remaining history pages as far as it can.
-
-Two interactions remain and N=5, so with no draft parked it stops on
-the last one rather than refusing to move."
-  (let ((result (agent-shell-viewport-tests--with-page-steps
-                 :entries '(("page three" . "three") ("page four" . "four"))
-                 :body (lambda () (agent-shell-viewport-next-page :n 5)))))
-    (should (equal (map-elt result :steps) 2))
-    (should-not (map-elt result :entered-edit))
-    (should (equal (map-elt result :initialized)
-                   '(:prompt "page four" :response "four")))))
-
-(ert-deftest agent-shell-viewport-next-page-n-past-last-enters-compose-test ()
-  "Test a prefix jump running past the newest interaction opens the draft.
-
-Pressing the key three times from page 2 of 4 would show pages 3 and 4
-and then restore the parked draft, so C-u 3 must land there too."
-  (let ((result (agent-shell-viewport-tests--with-page-steps
-                 :entries '(("page three" . "three") ("page four" . "four"))
-                 :snapshot '((:content . "draft") (:location . 1))
-                 :body (lambda () (agent-shell-viewport-next-page :n 3)))))
-    (should (equal (map-elt result :steps) 2))
-    (should (map-elt result :entered-edit))
-    (should-not (map-elt result :snapshot-after))))
-
-(ert-deftest agent-shell-viewport-next-page-n-from-last-page-enters-compose-test ()
-  "Test a prefix jump from the newest interaction opens the draft.
-
-Already being on the last page, there is nothing to step through, so
-any N restores the parked draft the way a plain step does."
-  (let ((result (agent-shell-viewport-tests--with-page-steps
-                 :entries '(("page three" . "three"))
-                 :position '((:current . 4) (:total . 4))
-                 :snapshot '((:content . "draft") (:location . 1))
-                 :body (lambda () (agent-shell-viewport-next-page :n 3)))))
-    (should (equal (map-elt result :steps) 0))
-    (should (map-elt result :entered-edit))
-    (should-not (map-elt result :snapshot-after))))
-
-(ert-deftest agent-shell-viewport-next-page-negative-n-moves-backwards-test ()
-  "Test a negative N reverses `agent-shell-viewport-next-page'.
-
-Emacs motion commands read a negative prefix argument as the same
-motion the other way, so C-u -2 f steps back twice."
-  (let ((result (agent-shell-viewport-tests--with-page-steps
-                 :entries '(("page one" . "one") ("page zero" . "zero"))
-                 :body (lambda () (agent-shell-viewport-next-page :n -2)))))
-    (should (equal (map-elt result :steps) 2))
-    (should (equal (map-elt result :directions) '(t t)))
-    (should (equal (map-elt result :initialized)
-                   '(:prompt "page zero" :response "zero")))))
-
-(ert-deftest agent-shell-viewport-previous-page-negative-n-moves-forwards-test ()
-  "Test a negative N reverses `agent-shell-viewport-previous-page'.
-
-C-u -2 b steps forward twice, mirroring the forward command."
-  (let ((result (agent-shell-viewport-tests--with-page-steps
-                 :entries '(("page three" . "three") ("page four" . "four"))
-                 :body (lambda () (agent-shell-viewport-previous-page -2)))))
-    (should (equal (map-elt result :steps) 2))
-    (should (equal (map-elt result :directions) '(nil nil)))
-    (should (equal (map-elt result :initialized)
-                   '(:prompt "page four" :response "four")))))
-
-(ert-deftest agent-shell-viewport-next-page-zero-n-does-nothing-test ()
-  "Test a zero N leaves the viewport where it is.
-
-Sitting on the newest interaction with a draft parked, C-u 0 f must not
-step, re-render, or consume the snapshot the way a plain step would."
-  (let ((result (agent-shell-viewport-tests--with-page-steps
-                 :entries '(("page three" . "three"))
-                 :position '((:current . 4) (:total . 4))
-                 :snapshot '((:content . "draft") (:location . 1))
-                 :body (lambda () (agent-shell-viewport-next-page :n 0)))))
-    (should (equal (map-elt result :steps) 0))
-    (should-not (map-elt result :initialized))
-    (should-not (map-elt result :entered-edit))
-    (should (equal (map-elt result :snapshot-after)
-                   '((:content . "draft") (:location . 1))))))
 
 (ert-deftest agent-shell-viewport-initialize-rerenders-header-position-test ()
   "Test `agent-shell-viewport--initialize' re-renders the header position.
@@ -7912,7 +10104,7 @@ interaction (e.g. \"1/2\" after switching to the latest interaction)."
           (setq agent-shell-viewport--position-cache '((:current . 1) (:total . 2)))
           (cl-letf (((symbol-function 'agent-shell-viewport--shell-buffer)
                      (lambda (&rest _) shell-buffer))
-                    ((symbol-function 'shell-maker-history-position)
+                    ((symbol-function 'agent-shell--turn-position)
                      (lambda () '((:current . 2) (:total . 2))))
                     ((symbol-function 'agent-shell-viewport--update-header)
                      (lambda ()
@@ -8015,6 +10207,137 @@ over from view mode."
       (kill-buffer viewport-buffer)
       (kill-buffer shell-buffer))))
 
+(ert-deftest agent-shell-response-start-ignores-prompt-text-in-response-test ()
+  "Test a response quoting the agent's own prompt is not read as a prompt.
+
+`comint-prompt-regexp' is the agent's prompt string unanchored (for
+example \"Claude> \"), so a tool result echoing that string matches it.
+`shell-maker--prompt-begin-position' matched such text and reported a
+prompt in the middle of a response, leaving
+`agent-shell--shell-response-start' with no end-of-prompt marker ahead of
+it.  A nil response start tells `agent-shell-other-buffer' point is on
+the live prompt, so switching from a completed interaction opened the
+viewport's compose buffer instead of its view."
+  (with-temp-buffer
+    (comint-mode)
+    (setq-local major-mode 'agent-shell-mode)
+    (setq-local comint-prompt-regexp "Claude> ")
+    (let ((inhibit-read-only t)
+          (response-start nil))
+      (insert (propertize "Claude> " 'field 'output
+                          'font-lock-face 'comint-highlight-prompt)
+              "show me the config\n")
+      (insert (propertize "<shell-maker-end-of-prompt>" 'shell-maker--marker t))
+      (setq response-start (point))
+      (insert "\n")
+      ;; A tool result quoting agent-shell's own source.
+      (insert "   :shell-prompt \"Claude> \"\n"
+              "   :shell-prompt-regexp \"Claude> \"\n"
+              "\n"
+              "Live in your session.\n")
+      (goto-char (point-min))
+      (search-forward "Live in your session")
+      (should (equal (agent-shell--shell-response-start) response-start)))))
+
+(ert-deftest agent-shell-response-start-above-first-prompt-test ()
+  "Test point in the welcome message still reaches the first response.
+
+Nothing precedes the welcome message, so there is no prompt to search
+back to.  Switching to the viewport from there shows the first
+interaction rather than opening compose."
+  (with-temp-buffer
+    (comint-mode)
+    (setq-local major-mode 'agent-shell-mode)
+    (setq-local comint-prompt-regexp "Claude> ")
+    (let ((inhibit-read-only t)
+          (response-start nil))
+      (insert "Welcome to Claude.\n\n")
+      (goto-char (point-min))
+      (save-excursion
+        (goto-char (point-max))
+        (insert (propertize "Claude> " 'field 'output
+                            'font-lock-face 'comint-highlight-prompt)
+                "hello\n"
+                (propertize "<shell-maker-end-of-prompt>" 'shell-maker--marker t))
+        (setq response-start (point))
+        (insert "\nhi there\n"))
+  (should (equal (agent-shell--shell-response-start) response-start)))))
+
+(ert-deftest agent-shell-after-turn-reconstruction-does-not-duplicate-test ()
+  "Real history extraction already includes late output before the prompt."
+  (dolist (expanded '(nil t))
+    (with-temp-buffer
+      (comint-mode)
+      (setq-local major-mode 'agent-shell-mode
+                  comint-prompt-regexp "Claude> "
+                  comint-use-prompt-regexp nil
+                  shell-maker--config
+                  (make-shell-maker-config :name "agent" :prompt "Claude> "
+                                           :prompt-regexp "Claude> "))
+      (let ((inhibit-read-only t))
+        (insert (propertize "Claude> " 'font-lock-face 'comint-highlight-prompt
+                            'field 'output)
+                "Run tests\n"
+                (propertize "<shell-maker-end-of-prompt>" 'shell-maker--marker t)
+                "\nResponse\n\n")
+        (setq-local comint-last-input-start (copy-marker (point-min)))
+        (agent-shell-ui-update-fragment
+         (agent-shell-ui-make-fragment-model
+          :namespace-id 1 :block-id "late" :label-left "Late command"
+          :body "Late output" :group-id "activity" :group-label "Ran a command"
+          :group-expanded expanded)
+         :expanded expanded)
+        (goto-char (point-max))
+        (let ((start (point-marker)))
+          (insert (propertize "Claude> " 'font-lock-face 'comint-highlight-prompt
+                              'field 'output))
+          (setq-local comint-last-prompt (cons start (point-marker))))
+        (goto-char (1- (marker-position (car comint-last-prompt))))
+        (let ((shell-buffer (current-buffer)))
+          (with-temp-buffer
+            (cl-letf (((symbol-function 'agent-shell--shell-buffer)
+                       (lambda (&rest _) shell-buffer))
+                      ((symbol-function 'agent-shell-viewport--position)
+                       (lambda (&rest _) nil))
+                      ((symbol-function 'agent-shell-viewport--update-header) #'ignore))
+              (agent-shell-viewport-view-mode)
+              (dotimes (_ 2)
+                (agent-shell-viewport-refresh)
+                (let* ((response (buffer-string))
+                       (position (string-match "Late command" response)))
+                  (should (= 1 (1- (length (split-string response "Late command")))))
+                  (should (equal (map-elt (get-text-property position 'agent-shell-ui-state response)
+                                          :group-id)
+                                 "1-activity")))))))))))
+
+(ert-deftest agent-shell-interaction-at-point-on-live-prompt-is-latest-test ()
+  "Point on the live prompt resolves to the newest interaction.
+
+Nothing is under point there, and shell-maker's backwards fallback
+skips the last response when it equals the last output, so a viewport
+refresh from the newest page used to show the page before it."
+  (let ((shell-buffer (agent-shell-viewport-tests--make-shell-buffer
+                       '(("one" . "first") ("two" . "second") ("three" . "third")))))
+    (unwind-protect
+        (with-current-buffer shell-buffer
+          (goto-char (point-max))
+          ;; Nothing under point on the live prompt, as in a real shell,
+          ;; whose comint field layout this buffer cannot reproduce.
+          (cl-letf* ((live-prompt (save-excursion (re-search-backward "Claude> ") (point)))
+                     (at-point (symbol-function 'shell-maker--command-and-response-at-point))
+                     ((symbol-function 'shell-maker--command-and-response-at-point)
+                      (lambda (&rest args)
+                        (unless (>= (point) live-prompt)
+                          (apply at-point args))))
+                     ((symbol-function 'agent-shell--shell-buffer)
+                      (lambda (&rest _) shell-buffer))
+                     ((symbol-function 'shell-maker-last-output)
+                      (lambda () "third")))
+            (let ((interaction (agent-shell-interaction-at-point)))
+              (should (equal (string-trim (map-elt interaction :prompt)) "three"))
+              (should (equal (string-trim (map-elt interaction :response)) "third")))))
+      (kill-buffer shell-buffer))))
+
 (ert-deftest agent-shell--refresh-session-title-skips-when-list-unsupported ()
   "Test `agent-shell--refresh-session-title' sends no request without `list'.
 
@@ -8048,6 +10371,372 @@ with \"Method not found\"."
                    (setq sent-method (map-elt (plist-get args :request) :method)))))
         (agent-shell--refresh-session-title)
         (should (equal sent-method "session/list"))))))
+
+(ert-deftest agent-shell--set-session-title-refreshes-viewport-header-test ()
+  "Changing the session title should immediately refresh an open viewport."
+  (let ((shell-buffer (generate-new-buffer " *agent-shell title shell*"))
+        (viewport-buffer (generate-new-buffer " *agent-shell title shell* [viewport]"))
+        (agent-shell-header-style 'text)
+        (agent-shell-show-session-id nil))
+    (unwind-protect
+        (progn
+          (with-current-buffer shell-buffer
+            (setq major-mode 'agent-shell-mode)
+            (setq-local agent-shell--state
+                        (list
+                         (cons :agent-config
+                               (list
+                                (cons :buffer-name "Claude Code")
+                                (cons :icon-name nil)))
+                         (cons :buffer shell-buffer)
+                         (cons :event-subscriptions nil)
+                         (cons :session
+                               (list
+                                (cons :id "test-session-id")
+                                (cons :title nil)
+                                (cons :model-id nil)
+                                (cons :models nil)
+                                (cons :mode-id nil)
+                                (cons :modes nil))))))
+          (with-current-buffer viewport-buffer
+            (setq major-mode 'agent-shell-viewport-view-mode))
+          (cl-letf (((symbol-function 'agent-shell--project-name)
+                     (lambda () "project"))
+                    ((symbol-function 'agent-shell--context-usage-indicator)
+                     (lambda () nil))
+                    ((symbol-function 'agent-shell--busy-indicator-frame)
+                     (lambda () nil))
+                    ((symbol-function 'agent-shell--update-header-and-mode-line)
+                     (lambda (&rest _)))
+                    ((symbol-function 'agent-shell-viewport--buffer)
+                     (lambda (&rest _) viewport-buffer))
+                    ((symbol-function 'agent-shell-viewport--shell-buffer)
+                     (lambda (&rest _) shell-buffer))
+                    ((symbol-function 'agent-shell-viewport--position)
+                     (lambda (&rest _)
+                       '((:current . 1) (:total . 1))))
+                    ((symbol-function 'agent-shell-viewport--busy-p)
+                     (lambda (&rest _) nil)))
+            (with-current-buffer shell-buffer
+              (agent-shell--set-session-title "Investigate text viewport header"))
+            (with-current-buffer viewport-buffer
+              (should
+               (string-match-p
+                "Investigate text viewport header"
+                (substring-no-properties header-line-format))))))
+      (kill-buffer viewport-buffer)
+      (kill-buffer shell-buffer))))
+
+(ert-deftest agent-shell-viewport--initialize-omits-leading-newline-test ()
+  "`agent-shell-viewport--initialize' must not prepend a layout newline.
+
+Submission trims surrounding whitespace, but layout still must not alter
+editable prompt text.  Completion, editing, and command handling should see
+leading-sensitive input such as `/compact' at `point-min'."
+  (let ((agent-shell-header-style 'text)
+        (agent-shell-file-completion-enabled nil))
+    (with-temp-buffer
+      (let ((viewport-buffer (current-buffer)))
+        (cl-letf (((symbol-function 'agent-shell-viewport--position)
+                   (lambda (&rest _) nil))
+                  ((symbol-function 'agent-shell-viewport--shell-buffer)
+                   (lambda (&rest _) viewport-buffer))
+                  ((symbol-function 'agent-shell-viewport--update-header)
+                   (lambda (&rest _))))
+          (agent-shell-viewport-edit-mode)
+          (agent-shell-viewport--initialize)
+          (insert "/compact")
+          (should (equal (buffer-string) "/compact")))))))
+
+(ert-deftest agent-shell-viewport--initialize-text-header-adds-display-only-spacer-test ()
+  "Text headers should get a display-only spacer, not real buffer text."
+  (let ((agent-shell-header-style 'text)
+        (agent-shell-file-completion-enabled nil))
+    (with-temp-buffer
+      (let ((viewport-buffer (current-buffer)))
+        (cl-letf (((symbol-function 'agent-shell-viewport--position)
+                   (lambda (&rest _) nil))
+                  ((symbol-function 'agent-shell-viewport--shell-buffer)
+                   (lambda (&rest _) viewport-buffer))
+                  ((symbol-function 'agent-shell-viewport--update-header)
+                   (lambda (&rest _))))
+          (agent-shell-viewport-edit-mode)
+          (agent-shell-viewport--initialize)
+          (let ((spacers (seq-filter (lambda (ov)
+                                       (equal (overlay-get ov 'before-string) "\n"))
+                                     (overlays-in (point-min) (point-min)))))
+            (should (= (length spacers) 1)))
+          (insert "/compact")
+          (should (equal (buffer-string) "/compact")))))))
+
+(ert-deftest agent-shell-viewport--initialize-text-header-spacer-survives-reinit-and-editing-test ()
+  "Text-header spacer should stay unique and not block editing at point-min."
+  (let ((agent-shell-header-style 'text)
+        (agent-shell-file-completion-enabled nil))
+    (with-temp-buffer
+      (let ((viewport-buffer (current-buffer)))
+        (cl-letf (((symbol-function 'agent-shell-viewport--position)
+                   (lambda (&rest _) nil))
+                  ((symbol-function 'agent-shell-viewport--shell-buffer)
+                   (lambda (&rest _) viewport-buffer))
+                  ((symbol-function 'agent-shell-viewport--update-header)
+                   (lambda (&rest _))))
+          (agent-shell-viewport-edit-mode)
+          (agent-shell-viewport--initialize)
+          (agent-shell-viewport--initialize)
+          (let ((spacers (seq-filter (lambda (ov)
+                                       (equal (overlay-get ov 'before-string) "\n"))
+                                     (overlays-in (point-min) (point-min)))))
+            (should (= (length spacers) 1)))
+          (insert "/compact")
+          (goto-char (point-min))
+          (insert "hello ")
+          (should (equal (buffer-string) "hello /compact"))
+          (let ((spacers (seq-filter (lambda (ov)
+                                       (equal (overlay-get ov 'before-string) "\n"))
+                                     (overlays-in (point-min) (point-min)))))
+            (should (= (length spacers) 1))))))))
+
+(ert-deftest agent-shell-viewport--initialize-text-header-spacer-survives-mode-switch-test ()
+  "Text-header spacer must stay unique across a reply's view->edit switch.
+
+`agent-shell-viewport-reply' switches the viewport buffer from view to
+edit mode, and that mode switch clears buffer-local vars.  Unless the
+spacer overlay reference survives, the previous overlay is orphaned and a
+new one is stacked on top, adding an extra visible blank line per reply."
+  (let ((agent-shell-header-style 'text)
+        (agent-shell-file-completion-enabled nil))
+    (with-temp-buffer
+      (let ((viewport-buffer (current-buffer)))
+        (cl-letf (((symbol-function 'agent-shell-viewport--position)
+                   (lambda (&rest _) nil))
+                  ((symbol-function 'agent-shell-viewport--shell-buffer)
+                   (lambda (&rest _) viewport-buffer))
+                  ((symbol-function 'agent-shell-viewport--update-header)
+                   (lambda (&rest _))))
+          (cl-flet ((count-spacers ()
+                      (length (seq-filter
+                               (lambda (ov)
+                                 (equal (overlay-get ov 'before-string) "\n"))
+                               (overlays-in (point-min) (point-min))))))
+            (agent-shell-viewport-edit-mode)
+            (agent-shell-viewport--initialize)
+            (should (= (count-spacers) 1))
+            ;; Simulate submit (-> view) then reply (-> edit) twice.
+            (dotimes (_ 2)
+              (agent-shell-viewport-view-mode)
+              (agent-shell-viewport-edit-mode)
+              (agent-shell-viewport--initialize)
+              (should (= (count-spacers) 1)))
+            (insert "/compact")
+            (should (equal (buffer-string) "/compact"))))))))
+
+(ert-deftest agent-shell-viewport-set-session-config-option-integration-test ()
+  "The config command is bound in both modes and refreshes the viewport."
+  (should (eq (lookup-key agent-shell-viewport-edit-mode-map (kbd "C-c C-s"))
+              #'agent-shell-viewport-set-session-config-option))
+  (should (eq (lookup-key agent-shell-viewport-view-mode-map (kbd "C-c C-s"))
+              #'agent-shell-viewport-set-session-config-option))
+  (let ((shell-buffer (generate-new-buffer " *test-shell*"))
+        (viewport-buffer (generate-new-buffer " *test-shell* [viewport]"))
+        called-buffer refreshed)
+    (unwind-protect
+        (with-current-buffer viewport-buffer
+          (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                     #'ignore))
+            (agent-shell-viewport-view-mode))
+          (cl-letf (((symbol-function 'agent-shell--current-shell)
+                     (lambda () shell-buffer))
+                    ((symbol-function 'agent-shell-viewport--buffer)
+                     (lambda (&rest _) viewport-buffer))
+                    ((symbol-function 'agent-shell-set-session-config-option)
+                     (lambda (on-success)
+                       (setq called-buffer (current-buffer))
+                       (funcall on-success)))
+                    ((symbol-function 'agent-shell-viewport--update-header)
+                     (lambda () (setq refreshed (current-buffer)))))
+            (agent-shell-viewport-set-session-config-option)
+            (should (eq called-buffer shell-buffer))
+            (should (eq refreshed viewport-buffer))))
+      (kill-buffer viewport-buffer)
+      (kill-buffer shell-buffer))))
+
+(ert-deftest agent-shell--prompt-queue-replace-replaces-in-place-test ()
+  "Test `agent-shell--prompt-queue-replace' replaces the request at INDEX."
+  (with-temp-buffer
+    (setq-local agent-shell--state (list (cons :pending-prompts (list "a" "b" "c"))))
+    (agent-shell--prompt-queue-replace :index 1 :prompt "b-edited")
+    (should (equal (map-elt agent-shell--state :pending-prompts)
+                   '("a" "b-edited" "c")))))
+
+(ert-deftest agent-shell--prompt-queue-replace-empty-keeps-request-test ()
+  "Test empty/whitespace/nil PROMPT leaves the request unchanged without error."
+  (with-temp-buffer
+    (setq-local agent-shell--state (list (cons :pending-prompts (list "a" "b" "c"))))
+    (agent-shell--prompt-queue-replace :index 1 :prompt "")
+    (agent-shell--prompt-queue-replace :index 1 :prompt "   ")
+    (agent-shell--prompt-queue-replace :index 1 :prompt nil)
+    (should (equal (map-elt agent-shell--state :pending-prompts)
+                   '("a" "b" "c")))))
+
+(ert-deftest agent-shell--prompt-queue-replace-out-of-range-noops-test ()
+  "Test out-of-range INDEX leaves the queue unchanged without error."
+  (with-temp-buffer
+    (setq-local agent-shell--state (list (cons :pending-prompts (list "a"))))
+    (agent-shell--prompt-queue-replace :index 5 :prompt "x")
+    (should (equal (map-elt agent-shell--state :pending-prompts) '("a")))))
+
+(ert-deftest agent-shell--prompt-queue-replace-shifted-queue-noops-test ()
+  "Test editing cannot replace another prompt after the queue shifts."
+  (with-temp-buffer
+    (setq-local agent-shell--state
+                (list (cons :pending-prompts (list "selected" "after"))))
+    (agent-shell--prompt-queue-replace
+     :index 1 :expected "selected" :prompt "selected-edited")
+    (should (equal (map-elt agent-shell--state :pending-prompts)
+                   '("selected" "after")))))
+
+(ert-deftest agent-shell--prompt-queue-display-buttons-invoke-commands-test ()
+  "Test the pending prompts fragment renders buttons bound to the queue commands.
+
+Point on a button and RET (or a mouse-1 click) must run the command, so
+each button's label carries a keymap binding both to it."
+  (with-temp-buffer
+    (setq major-mode 'agent-shell-mode)
+    (setq-local agent-shell--state (list (cons :pending-prompts (list "a"))
+                                         (cons :request-count 1)))
+    (let (body)
+      (cl-letf (((symbol-function 'agent-shell--update-fragment)
+                 (lambda (&rest args) (setq body (plist-get args :body))))
+                ((symbol-function 'shell-maker-busy) (lambda (&rest _) t)))
+        (agent-shell--prompt-queue-display)
+        (should body)
+        (dolist (action '(("Edit" . agent-shell-prompt-queue-edit)
+                          ("Resume" . agent-shell-prompt-queue-resume)
+                          ("Remove" . agent-shell-prompt-queue-remove)))
+          (let ((keymap (get-text-property (string-match (car action) body)
+                                           'keymap body)))
+            (should (eq (lookup-key keymap (kbd "RET")) (cdr action)))
+            (should (eq (lookup-key keymap [mouse-1]) (cdr action)))))))))
+
+(ert-deftest agent-shell--prompt-queue-display-buttons-bind-keys-test ()
+  "Test each queue action has a key that works from any button in the row.
+
+Like the permission dialog, the keys live in a keymap shared by every
+button, so \"e\" edits while point sits on the Remove button."
+  (with-temp-buffer
+    (setq major-mode 'agent-shell-mode)
+    (setq-local agent-shell--state (list (cons :pending-prompts (list "a"))
+                                         (cons :request-count 1)))
+    (let (body)
+      (cl-letf (((symbol-function 'agent-shell--update-fragment)
+                 (lambda (&rest args) (setq body (plist-get args :body))))
+                ((symbol-function 'shell-maker-busy) (lambda (&rest _) t)))
+        (agent-shell--prompt-queue-display)
+        ;; The key is shown in each label, ...
+        (should (string-match-p "Edit (e)" body))
+        (should (string-match-p "Resume (r)" body))
+        (should (string-match-p "Remove (d)" body))
+        ;; ... and every key resolves from a single button.
+        (let ((keymap (get-text-property (string-match "Remove" body)
+                                         'keymap body)))
+          (should (eq (lookup-key keymap (kbd "e"))
+                      'agent-shell-prompt-queue-edit))
+          (should (eq (lookup-key keymap (kbd "r"))
+                      'agent-shell-prompt-queue-resume))
+          (should (eq (lookup-key keymap (kbd "d"))
+                      'agent-shell-prompt-queue-remove)))))))
+
+(ert-deftest agent-shell-prompt-queue-edit-no-pending-errors-test ()
+  "Test `agent-shell-prompt-queue-edit' errors when the queue is empty."
+  (with-temp-buffer
+    (setq major-mode 'agent-shell-mode)
+    (setq-local agent-shell--state (list (cons :pending-prompts nil)))
+    (should-error (call-interactively #'agent-shell-prompt-queue-edit)
+                  :type 'user-error)))
+
+(ert-deftest agent-shell-prompt-queue-edit-minibuffer-replaces-test ()
+  "Test minibuffer edit prefills current text and replaces in place."
+  (with-temp-buffer
+    (setq major-mode 'agent-shell-mode)
+    (setq-local agent-shell--state (list (cons :pending-prompts (list "a" "b" "c"))))
+    (let ((agent-shell-prefer-viewport-interaction nil)
+          read-initial)
+      (cl-letf (((symbol-function 'agent-shell--prompt-queue-read)
+                 (lambda (&rest args)
+                   (setq read-initial (plist-get args :initial))
+                   "b-edited")))
+        (agent-shell-prompt-queue-edit 1)
+        (should (equal read-initial "b"))
+        (should (equal (map-elt agent-shell--state :pending-prompts)
+                       '("a" "b-edited" "c")))))))
+
+(ert-deftest agent-shell-prompt-queue-edit-viewport-prefills-test ()
+  "Test viewport edit prefills current text and records the edit index."
+  (let ((shell-buffer (generate-new-buffer " *test-shell*"))
+        (agent-shell-prefer-viewport-interaction t)
+        displayed-buffer)
+    (unwind-protect
+        (with-current-buffer shell-buffer
+          (setq major-mode 'agent-shell-mode)
+          (setq-local agent-shell--state
+                      (list (cons :pending-prompts (list "a" "b" "c"))))
+          (cl-letf (((symbol-function 'agent-shell-viewport--initialize)
+                     (lambda (&rest _) (erase-buffer)))
+                    ((symbol-function 'agent-shell-viewport--update-header)
+                     #'ignore)
+                    ((symbol-function 'agent-shell--display-buffer)
+                     (lambda (buf) (setq displayed-buffer buf))))
+            (agent-shell-prompt-queue-edit 1)
+            (should displayed-buffer)
+            (with-current-buffer displayed-buffer
+              (should (equal (string-trim (buffer-string)) "b"))
+              (should (= agent-shell-viewport--edit-pending-index 1))
+              (should (equal agent-shell-viewport--edit-pending-prompt "b")))))
+      (kill-buffer shell-buffer)
+      (when-let ((vp (get-buffer " *test-shell* [viewport]")))
+        (kill-buffer vp)))))
+
+(ert-deftest agent-shell-viewport-compose-send-edit-replaces-test ()
+  "Test every compose send path replaces the pending prompt being edited.
+
+Sending the edit as a new prompt instead would leave the original queued
+as well, so both versions would run."
+  (dolist (send '(agent-shell-viewport-compose-send-and-kill
+                  agent-shell-viewport--compose-deliver
+                  agent-shell-viewport-compose-send-and-dismiss))
+    (let ((shell-buffer (generate-new-buffer " *test-shell*"))
+          replaced sent)
+      (unwind-protect
+          (with-temp-buffer
+            (insert "b-edited")
+            (setq agent-shell-viewport--edit-pending-index 1
+                  agent-shell-viewport--edit-pending-prompt "b")
+            (cl-letf (((symbol-function 'derived-mode-p)
+                       (lambda (&rest _) t))
+                      ((symbol-function 'agent-shell-viewport--shell-buffer)
+                       (lambda (&rest _) shell-buffer))
+                      ((symbol-function 'agent-shell--prompt-queue-replace)
+                       (lambda (&rest args) (setq replaced args)))
+                      ((symbol-function 'agent-shell--prompt-send)
+                       (lambda (&rest _) (setq sent t)))
+                      ((symbol-function 'agent-shell--insert-to-shell-buffer)
+                       (lambda (&rest _) (setq sent t)))
+                      ((symbol-function 'agent-shell-viewport--hold-p)
+                       (lambda (&rest _) t))
+                      ((symbol-function 'agent-shell-viewport--initialize) #'ignore)
+                      ((symbol-function 'agent-shell-viewport--dismiss) #'ignore)
+                      ((symbol-function 'kill-buffer) #'ignore)
+                      ((symbol-function 'pop-to-buffer) #'ignore))
+              (funcall send)
+              (should (equal (list send (plist-get replaced :index)
+                                   (plist-get replaced :expected)
+                                   (plist-get replaced :prompt))
+                             (list send 1 "b" "b-edited")))
+              (should-not sent)
+              (should-not agent-shell-viewport--edit-pending-index)
+              (should-not agent-shell-viewport--edit-pending-prompt)))
+        (kill-buffer shell-buffer)))))
 
 ;;; Tests for agent-shell--activity-group-id
 
@@ -8411,6 +11100,101 @@ completion) and renders no lasting interleaved content."
       (should (equal (map-nested-elt state '(:tool-calls "A" :group-id))
                      (map-nested-elt state '(:tool-calls "B" :group-id)))))
       (kill-buffer buffer))))
+
+(ert-deftest agent-shell--plan-permission-renders-after-markdown-shrinks-test ()
+  "A Markdown plan above a live prompt must not hide its permission buttons."
+  (agent-shell-tests--with-persistent-prompt-shell
+   (lambda ()
+     (insert "typed but not submitted")
+     (let ((plan (concat "# Plan\n\n"
+                         (string-join (make-list 40 "**Do the work**") "\n")))
+           (agent-shell-section-functions
+            (list (lambda (range)
+                    (dolist (part '(:padding :group-header :block :body :label-right))
+                      (when-let* ((end (map-nested-elt range (list part :end))))
+                        (should (<= end (point-max)))))))))
+       (agent-shell--on-notification
+        :state agent-shell--state
+        :acp-notification
+        `((method . "session/update")
+          (params (update (sessionUpdate . "tool_call")
+                          (toolCallId . "exit-plan") (title . "ExitPlanMode")
+                          (kind . "other") (status . "pending")
+                          (rawInput (plan . ,plan))))))
+       (agent-shell--on-request
+        :state agent-shell--state
+        :acp-request
+        `((method . "session/request_permission") (id . 7)
+          (params (options . [((kind . "allow_once") (name . "Approve")
+                                (optionId . "approve"))
+                              ((kind . "reject_once") (name . "Deny")
+                                (optionId . "deny"))])
+                  (toolCall (toolCallId . "exit-plan") (title . "ExitPlanMode")
+                            (kind . "other")
+                            (rawInput (plan . ,plan)))))))
+     (should (text-property-any (point-min) (point-max)
+                                'agent-shell-permission-button t))
+     (should (string-suffix-p "Claude> typed but not submitted"
+                              (buffer-substring-no-properties
+                               (point-min) (point-max)))))
+   :busy t))
+
+(ert-deftest agent-shell--update-fragment-out-of-turn-resets-undo-history-test ()
+  "Undo after an out-of-turn render undoes what was typed at the prompt.
+
+With the persistent prompt off, only `agent-shell--render-above-prompt'
+places an out-of-turn fragment above the live prompt, pushing the input
+typed in the meantime away from the positions its undo entries hold.
+Without a reset, undo would edit the agent output instead."
+  (should (equal
+           (agent-shell-tests--with-persistent-prompt-shell
+            (lambda ()
+              (let ((agent-shell-persistent-prompt-enabled nil)
+                    (agent-shell--stream-render-interval nil))
+                (cl-letf (((symbol-function 'agent-shell-viewport--buffer) #'ignore))
+                  (buffer-enable-undo)
+                  (goto-char (point-max))
+                  (insert "draft")
+                  (undo-boundary)
+                  (let ((agent-shell--render-above-prompt t))
+                    (agent-shell--update-fragment
+                     :state agent-shell--state
+                     :block-id "out-of-turn"
+                     :body "Late agent output"
+                     :create-new t))
+                  ;; Stands in for the command loop, which boundaries the
+                  ;; undo list before running the undo command.
+                  (undo-boundary)
+                  (undo)
+                  (list (cons :prompt-input (agent-shell--prompt-input))
+                        (cons :output-intact (and (string-match-p
+                                                   "Late agent output" (buffer-string))
+                                                  t)))))))
+           '((:prompt-input . nil) (:output-intact . t)))))
+
+(ert-deftest agent-shell--update-fragment-renders-without-live-prompt-test ()
+  "A fragment rendered with no live prompt below it still gets markdown.
+A restore renders history narrowed above the live prompt, so nothing is
+rendered above a prompt, and with no `agent-shell-section-functions'
+there are no section ranges to track either."
+  (with-temp-buffer
+    (setq major-mode 'agent-shell-mode)
+    (setq-local comint-last-output-start (copy-marker (point-min)))
+    (let ((agent-shell-persistent-prompt-enabled nil)
+          (agent-shell-section-functions nil)
+          (state `((:buffer . ,(current-buffer))
+                   (:request-count . 1))))
+      (cl-letf (((symbol-function 'agent-shell-viewport--buffer) #'ignore))
+        (agent-shell--update-fragment
+         :state state :block-id "a"
+         :body "Plain **bold** end."
+         :expanded t)))
+    (goto-char (point-min))
+    (should-not (search-forward "**" nil t))
+    (should (search-forward "bold" nil t))
+    (should (memq 'agent-shell-markdown-bold
+                  (ensure-list (get-text-property (1- (point)) 'face))))
+    (should (eq 'output (get-text-property (1- (point)) 'field)))))
 
 (ert-deftest agent-shell--activity-group-header-label-test ()
   "Header glyph is `completed' only when every member is.
@@ -9390,6 +12174,47 @@ prompt the user was typing into while the agent started."
         (should-error (agent-shell-interrupt t) :type 'user-error)
         (should-not shut-down)))))
 
+(ert-deftest agent-shell-interrupt-releases-a-detached-turn-hold-test ()
+  "Interrupting cancels a detached turn, so its queue hold goes too.
+
+The hold exists only because that turn runs with the shell looking idle.
+Left in place after the cancel, every later plain send would queue
+without notice until a manual resume."
+  (dolist (case '((detached-turn nil)
+                  ;; A steer in flight settles the pause itself.
+                  (steering steering)))
+    (with-temp-buffer
+      (setq major-mode 'agent-shell-mode)
+      (setq-local agent-shell--state (agent-shell--make-state :buffer (current-buffer)))
+      (map-put! agent-shell--state :session (list (cons :id "sess-1")))
+      (map-put! agent-shell--state :prompt-queue-paused (nth 0 case))
+      (cl-letf (((symbol-function 'acp-send-notification) #'ignore)
+                ((symbol-function 'agent-shell-elicitation--cancel-pending) #'ignore))
+        (agent-shell-interrupt t))
+      (should (eq (map-elt agent-shell--state :prompt-queue-paused) (nth 1 case))))))
+
+(ert-deftest agent-shell-viewport-interrupt-reaches-a-detached-turn-test ()
+  "The viewport interrupts a detached turn though the shell is not busy."
+  (let ((shell-buffer (generate-new-buffer " *test-shell*"))
+        interrupted)
+    (unwind-protect
+        (progn
+          (with-current-buffer shell-buffer
+            (setq-local agent-shell--state
+                        (list (cons :prompt-queue-paused 'detached-turn))))
+          (with-temp-buffer
+            (cl-letf (((symbol-function 'agent-shell-viewport--ensure-buffer) #'ignore)
+                      ((symbol-function 'agent-shell-viewport--shell-buffer)
+                       (lambda (&rest _) shell-buffer))
+                      ((symbol-function 'agent-shell-viewport--busy-p) #'ignore)
+                      ((symbol-function 'agent-shell-interrupt-confirmed-p)
+                       (lambda (&rest _) t))
+                      ((symbol-function 'agent-shell-interrupt)
+                       (lambda (&rest _) (setq interrupted t))))
+              (ignore-errors (agent-shell-viewport-interrupt))))
+          (should interrupted))
+      (kill-buffer shell-buffer))))
+
 (ert-deftest agent-shell-quote-region-quotes-into-live-prompt-test ()
   "Quoting a region mid-turn goes to the prompt, not the minibuffer.
 
@@ -9553,6 +12378,63 @@ is left as it was."
                        (point-min) (agent-shell--prompt-input-start))
                       transcript))))
    :busy t))
+
+(ert-deftest agent-shell-quote-region-without-prompt-follows-send-setting-test ()
+  "With no prompt to quote into, the quote is sent the way a prompt is.
+
+It goes through `agent-shell--prompt-send' with no disposition, so a busy
+shell steers or queues as `agent-shell-busy-submit-default-function'
+says, rather than always queueing."
+  (with-temp-buffer
+    (setq major-mode 'agent-shell-mode)
+    (let (sent queued-directly)
+      (cl-letf (((symbol-function 'agent-shell--prompt-queue-read)
+                 (lambda (&rest args) (plist-get args :initial)))
+                ((symbol-function 'agent-shell--prompt-send)
+                 (cl-function
+                  (lambda (&key prompt disposition &allow-other-keys)
+                    (setq sent (list prompt disposition)))))
+                ((symbol-function 'agent-shell-prompt-queue)
+                 (lambda (&rest _) (setq queued-directly t)))
+                ((symbol-function 'agent-shell--can-insert-into-prompt-p) #'ignore)
+                ((symbol-function 'agent-shell--get-region)
+                 (lambda (&rest _) '((:content . "picked lines"))))
+                ((symbol-function 'agent-shell--typing-at-prompt-p) #'ignore)
+                ((symbol-function 'shell-maker-point-at-last-prompt-p) #'ignore)
+                ((symbol-function 'region-active-p) (lambda () t)))
+        (agent-shell-quote-region))
+      (should-not queued-directly)
+      (should (equal sent (list (concat "\n\n" (agent-shell--block-quote "picked lines") "\n\n")
+                                nil))))))
+
+(ert-deftest agent-shell-insert-shell-command-output-without-prompt-follows-send-setting-test ()
+  "With no prompt to insert into, command output is sent the way a prompt is."
+  (with-temp-buffer
+    (setq major-mode 'agent-shell-mode)
+    (let ((shell-buffer (current-buffer))
+          sent queued-directly)
+      (cl-letf (((symbol-function 'agent-shell--prompt-queue-read)
+                 (lambda (&rest args) (plist-get args :initial)))
+                ((symbol-function 'agent-shell--prompt-send)
+                 (cl-function
+                  (lambda (&key prompt disposition &allow-other-keys)
+                    (setq sent (list prompt disposition)))))
+                ((symbol-function 'agent-shell-prompt-queue)
+                 (lambda (&rest _) (setq queued-directly t)))
+                ((symbol-function 'agent-shell--can-insert-into-prompt-p) #'ignore)
+                ((symbol-function 'read-string) (lambda (&rest _) "echo hello"))
+                ((symbol-function 'agent-shell--current-shell)
+                 (lambda (&rest _) shell-buffer))
+                ((symbol-function 'agent-shell--build-command-for-execution)
+                 #'identity)
+                ((symbol-function 'agent-shell--display-buffer) #'ignore))
+        (agent-shell-insert-shell-command-output)
+        (with-timeout (5 (ert-fail "Command output never arrived"))
+          (while (not (or sent queued-directly))
+            (accept-process-output nil 0.05))))
+      (should-not queued-directly)
+      (should (string-match-p "```shell\n\\$ echo hello\n\nhello" (car sent)))
+      (should-not (cadr sent)))))
 
 (ert-deftest agent-shell-insert-shell-command-output-into-viewport-test ()
   "Command output run from a viewport is appended to its compose buffer.
@@ -9792,6 +12674,30 @@ written for them."
           (should-error (agent-shell-prompt-queue "") :type 'user-error))
         (should-not submitted)
         (should-not (map-elt agent-shell--state :pending-prompts))))))
+
+(ert-deftest agent-shell-submit-does-not-fire-into-a-paused-queue-test ()
+  "Submitting while the queue is paused hands the text on rather than sending it.
+
+A steer answered with `startedNewTurn' leaves a turn running that no
+`session/prompt' owns, so `shell-maker-busy' reports nothing while the
+agent works.  Gating on that alone would call `shell-maker-submit' and
+fire a prompt straight at a working agent, which is exactly what the
+pause exists to stop."
+  (should (equal
+           (agent-shell-tests--with-persistent-prompt-shell
+            (lambda ()
+              (insert "typed while paused")
+              (let (handed-on submitted)
+                (cl-letf (((symbol-function 'agent-shell--prompt-queue-paused-p)
+                           (lambda (&rest _) 'detached-turn))
+                          ((symbol-function 'shell-maker-submit)
+                           (lambda (&rest _) (setq submitted t))))
+                  (let ((agent-shell-busy-submit-default-function
+                         (lambda (prompt) (setq handed-on prompt))))
+                    (agent-shell-submit)))
+                (list :handed-on handed-on :submitted submitted)))
+            :busy nil)
+           '(:handed-on "typed while paused" :submitted nil))))
 
 (ert-deftest agent-shell--live-input-prompt-p-zero-length-test ()
   "A collapsed prompt span is not a prompt.
@@ -10714,6 +13620,52 @@ body to measure."
                      (agent-shell--fit-to-window-line
                       :text "cd /tmp" :buffer (current-buffer)))))))
 
+(ert-deftest agent-shell-make-tool-call-label-prefix-description-test ()
+  "A title and description where one extends the other render once.
+
+claude-agent-acp titles an Agent call with its description plus an
+effort suffix, so showing both repeats the description."
+  (let ((label (lambda (title description)
+                 (map-elt (agent-shell-make-tool-call-label
+                           `((:tool-calls . (("t1" . ((:kind . "think")
+                                                      (:status . "completed")
+                                                      (:title . ,title)
+                                                      (:description . ,description))))))
+                           "t1")
+                          :title))))
+    ;; The title extends the description.
+    (let ((rendered (funcall label "Fix bug (medium effort)" "Fix bug")))
+      (should (equal "Fix bug (medium effort)" (substring-no-properties rendered)))
+      (should (equal 'default (get-text-property 0 'font-lock-face rendered))))
+    ;; The description extends the title.
+    (let ((rendered (funcall label "Fix bug" "Fix bug in the parser")))
+      (should (equal "Fix bug in the parser" (substring-no-properties rendered)))
+      (should (equal 'default (get-text-property 0 'font-lock-face rendered))))
+    ;; A prefix ending mid-word is a different string, so both render.
+    (should (equal "Read Readme update"
+                   (substring-no-properties (funcall label "Read" "Readme update"))))
+    (should (equal "Readme update Read"
+                   (substring-no-properties (funcall label "Readme update" "Read"))))))
+
+(ert-deftest agent-shell-make-tool-call-label-merged-read-dims-line-range-test ()
+  "A read whose title and description render once keeps its dimmed range."
+  (let ((label (lambda (title description)
+                 (map-elt (agent-shell-make-tool-call-label
+                           `((:tool-calls . (("t1" . ((:kind . "read")
+                                                      (:status . "completed")
+                                                      (:title . ,title)
+                                                      (:description . ,description))))))
+                           "t1")
+                          :title))))
+    (dolist (rendered (list (funcall label "file.el (10 - 20)" "file.el (10 - 20)")
+                            (funcall label "file.el (10 - 20)" "file.el")
+                            (funcall label "file.el" "file.el (10 - 20)")))
+      (should (equal "file.el (10 - 20)" (substring-no-properties rendered)))
+      (should (equal 'default (get-text-property 0 'font-lock-face rendered)))
+      (should (equal 'agent-shell-section-annotation
+                     (get-text-property (string-search "(" rendered)
+                                        'font-lock-face rendered))))))
+
 (ert-deftest agent-shell--tag-untagged-output-tags-same-chars-test ()
   "Tagging only the untagged tail covers what a whole-range tag would."
   (with-temp-buffer
@@ -10800,6 +13752,44 @@ a real button."
                                     (agent-shell--make-button
                                      :text (propertize "x" 'face 'agent-shell-link)
                                      :boxed nil :action #'ignore)))))
+(ert-deftest agent-shell--render-tool-call-fragment-preserves-grouping-test ()
+  "The centralized tool-call renderer keeps upstream grouping behavior."
+  (let ((state (list (cons :buffer (current-buffer))
+                     (cons :request-count 1)
+                     (cons :last-entry-type "agent_message_chunk")
+                     (cons :activity-group-count 0)
+                     (cons :expanded-activity-group nil)
+                     (cons :tool-calls
+                           '(("tc1" . ((:title . "Read")
+                                       (:status . "in_progress")
+                                       (:kind . "read")))))))
+        (agent-shell-activity-group-header-label-function
+         #'agent-shell-activity-group-count-label)
+        calls)
+    (cl-letf (((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest args)
+                 (push args calls))))
+      (agent-shell--render-tool-call-fragment
+       :state state
+       :tool-call-id "tc1"))
+    (let ((member-call
+           (seq-find (lambda (args)
+                       (equal (plist-get args :block-id) "tc1"))
+                     calls))
+          (group-call
+           (seq-find (lambda (args)
+                       (equal (plist-get args :block-id) "activity-1"))
+                     calls)))
+      (should (equal (plist-get member-call :group-id) "activity-1"))
+      (should (equal (plist-get member-call :group-label)
+                     agent-shell--activity-group-label))
+      (should (eq (plist-get member-call :group-expanded)
+                  (agent-shell--activity-group-initial-expanded-p)))
+      (should group-call)
+      (should (string-match-p
+               "Activity 0/1"
+               (substring-no-properties
+                (plist-get group-call :label-left)))))))
 
 (ert-deftest agent-shell--typing-at-prompt-p-test ()
   "A character key typed at the live prompt is input, not a command.
@@ -11278,6 +14268,55 @@ refused, leaving the text recoverable from `minibuffer-history' alone."
                      (user-error (error-message-string error)))
                    "This agent does not support steering"))))
 
+(ert-deftest agent-shell-prompt-steer-confirms-a-blocked-shell-before-reading-test ()
+  "The blocked-shell question is asked before the prompt is composed.
+
+Same reason as the capability guard above: refusing after the prompt is
+typed leaves the text recoverable from `minibuffer-history' alone."
+  (let ((asked-before-read nil)
+        (read-called nil))
+    (cl-letf (((symbol-function 'agent-shell--shell-buffer)
+               (lambda (&rest _) (current-buffer)))
+              ((symbol-function 'shell-maker-busy) (lambda (&rest _) t))
+              ((symbol-function 'agent-shell-steering-supported-p)
+               (lambda (&rest _) t))
+              ((symbol-function 'agent-shell-status) (lambda (&rest _) 'blocked))
+              ((symbol-function 'y-or-n-p)
+               (lambda (&rest _) (setq asked-before-read (not read-called)) nil))
+              ((symbol-function 'agent-shell--prompt-queue-read)
+               (lambda (&rest _) (setq read-called t) "prompt")))
+      (should (equal (condition-case error
+                         (agent-shell-prompt-steer)
+                       (user-error (error-message-string error)))
+                     "Steering cancelled"))
+      (should asked-before-read)
+      (should-not read-called))))
+
+(ert-deftest agent-shell-prompt-steer-asks-a-blocked-shell-only-once-test ()
+  "Confirming before the read must not be re-asked by the send.
+
+The command answers the question, so `agent-shell--prompt-steer' is told
+it is already confirmed; without that the user is asked twice for one
+steer."
+  (let ((asked 0))
+    (cl-letf (((symbol-function 'agent-shell--shell-buffer)
+               (lambda (&rest _) (current-buffer)))
+              ((symbol-function 'shell-maker-busy) (lambda (&rest _) t))
+              ((symbol-function 'agent-shell-steering-supported-p)
+               (lambda (&rest _) t))
+              ((symbol-function 'agent-shell-status) (lambda (&rest _) 'blocked))
+              ((symbol-function 'agent-shell--prompt-queue-migrate) #'ignore)
+              ((symbol-function 'agent-shell--prompt-queue-paused-p) #'ignore)
+              ((symbol-function 'agent-shell--state) (lambda (&rest _) nil))
+              ((symbol-function 'y-or-n-p)
+               (lambda (&rest _) (setq asked (1+ asked)) t))
+              ((symbol-function 'agent-shell--prompt-queue-read)
+               (lambda (&rest _) "just the filenames"))
+              ((symbol-function 'agent-shell-experimental--send-steering)
+               (lambda (&rest _) 'steered)))
+      (should (eq (agent-shell-prompt-steer) 'steered))
+      (should (equal asked 1)))))
+
 (cl-defun agent-shell-tests--steer-outcome (&key outcome busy request-failed)
   "Steer a prompt, answer with OUTCOME, and return what became of it.
 
@@ -11381,6 +14420,9 @@ non-nil when point came back to where the draft was being typed."
          (buffer (generate-new-buffer " *agent-shell-steer-render-test*"))
          (fake-process (start-process "fake-agent" buffer "cat")))
     (set-process-query-on-exit-flag fake-process nil)
+    ;; The default sentinel reports the exit into the buffer, whose comint
+    ;; output is read-only, and the failing sentinel aborts the whole run.
+    (set-process-sentinel fake-process #'ignore)
     (unwind-protect
         (with-current-buffer buffer
           (comint-mode)
@@ -11389,6 +14431,8 @@ non-nil when point came back to where the draft was being typed."
                              (cons :chunked-group-count 0)
                              (cons :last-entry-type "agent_message_chunk")
                              (cons :event-subscriptions nil)
+                             (cons :activity-group-count 0)
+                             (cons :tool-calls nil)
                              (cons :agent-config '((:shell-prompt . "Claude> "))))))
             ;; Rendering a steered prompt emits `input-submitted', which is
             ;; dispatched through the shell buffer's own state, so stand
@@ -11435,11 +14479,11 @@ hides that."
   (dolist (idle '(nil t))
     (let ((rendered (agent-shell-tests--render-steered-prompt "just the filenames"
                                                               :idle idle)))
-    (should (equal (map-elt rendered :text)
-                   (concat "Claude> list the files<shell-maker-end-of-prompt>\n"
-                           "Listing \n\n"
-                           "Claude> [steer] just the filenames"
-                           "<shell-maker-end-of-prompt>\n"
+      (should (equal (map-elt rendered :text)
+                     (concat "Claude> list the files<shell-maker-end-of-prompt>\n"
+                             "Listing \n\n"
+                             "Claude> [steer] just the filenames"
+                             "<shell-maker-end-of-prompt>\n"
                              "Claude> ")))
       ;; Not "user_message_chunk": that asks the notification dispatch to
       ;; insert an end-of-prompt marker of its own on the next update.
@@ -11463,6 +14507,364 @@ Chat mode hides that span and labels the prompt as steered instead."
     (should (eq (get-text-property (string-match "@/tmp/example.png" text)
                                    'display text)
                 'preview))))
+
+(ert-deftest agent-shell-experimental--steered-prompt-is-extractable-test ()
+  "A steered prompt reads as a prompt to `shell-maker--extract-history'.
+
+Extraction finds prompts with `shell-maker--re-search-forward-prompt',
+which requires the literal `comint-highlight-prompt' face via `memq'.
+Inheriting it through `agent-shell-prompt' does not count, so a steer
+faced with `agent-shell-prompt' alone is invisible there: its prompt, its
+response and its raw `<shell-maker-end-of-prompt>' text are all swallowed
+into the preceding interaction's response instead of forming one of their
+own.  Same face list a restored prompt carries for the same reason."
+  (let* (;; Bound on rather than inherited, so this covers the persistent
+         ;; prompt regardless of which way the default points: the shell
+         ;; keeps a prompt at the buffer end for the whole turn, and the
+         ;; steer renders above it.
+         (agent-shell-persistent-prompt-enabled t)
+         (buffer (generate-new-buffer " *agent-shell-steer-extract-test*"))
+         (fake-process (start-process "fake-agent" buffer "cat")))
+    (set-process-query-on-exit-flag fake-process nil)
+    ;; The default sentinel reports the exit into read-only comint output,
+    ;; and the failing sentinel aborts the whole run.
+    (set-process-sentinel fake-process #'ignore)
+    (unwind-protect
+        (with-current-buffer buffer
+          (comint-mode)
+          (setq-local comint-prompt-regexp "Claude> ")
+          (setq-local comint-use-prompt-regexp t)
+          (setq-local shell-maker--config
+                      (make-shell-maker-config
+                       :name "agent"
+                       :prompt "Claude> "
+                       :prompt-regexp "Claude> "))
+          (let ((state (list (cons :buffer (current-buffer))
+                             (cons :chunked-group-count 0)
+                             (cons :last-entry-type "agent_message_chunk")
+                             (cons :event-subscriptions nil)
+                             (cons :agent-config '((:shell-prompt . "Claude> "))))))
+            (setq-local agent-shell--state state)
+            (setq major-mode 'agent-shell-mode)
+            (cl-letf (((symbol-function 'shell-maker--process) (lambda () fake-process))
+                      ((symbol-function 'shell-maker-busy) (lambda (&rest _) t)))
+              ;; The turn so far: a prompt the user submitted, faced the way
+              ;; the shell faces its own, closed by a real marker.
+              (let ((inhibit-read-only t))
+                (goto-char (point-max))
+                (insert (propertize
+                         "Claude> "
+                         'font-lock-face '(agent-shell-prompt comint-highlight-prompt)
+                         'field 'output)
+                        "list the files"))
+              (set-marker (process-mark fake-process) (point-max))
+              (shell-maker-insert-end-of-prompt-marker)
+              (let ((inhibit-read-only t))
+                (goto-char (point-max))
+                (insert "\nListing "))
+              ;; The prompt the shell keeps at the buffer end for the turn.
+              (shell-maker--output-filter fake-process "\nClaude> ")
+              (agent-shell-experimental--render-steered-prompt
+               :state state :prompt "just the filenames")
+              ;; The agent answers the steer, still inside the same turn, so
+              ;; it streams in above that live prompt.
+              (let ((live (and comint-last-prompt (car comint-last-prompt)))
+                    (inhibit-read-only t))
+                (save-excursion
+                  (goto-char (if live (marker-position live) (point-max)))
+                  (insert "a.el b.el\n")))
+              (should (equal (mapcar (lambda (exchange)
+                                       (cons (substring-no-properties (car exchange))
+                                             (substring-no-properties (cdr exchange))))
+                                     (shell-maker--extract-history "Claude> "))
+                             '(("list the files" . "Listing")
+                               ("[steer] just the filenames" . "a.el b.el")))))))
+      (when (process-live-p fake-process)
+        (delete-process fake-process))
+      (kill-buffer buffer))))
+
+(cl-defun agent-shell-tests--steer-with-viewport (&key park-point page)
+  "Land a steer mid-turn with a viewport following the turn.
+
+PARK-POINT leaves the shell's own point inside the interaction being
+steered before the steer lands, which is where a viewport user's shell
+point sits: they left the shell on the interaction they were reading.
+Without it point is at the buffer end, where a prompt submitted through
+comint leaves it.
+
+PAGE, when non-nil, is called with the viewport current once the steer's
+answer has streamed in, standing for the user paging from the page the
+steer landed on; whatever it returns comes back under `:paged'.
+
+The answer to the steer is text followed by a tool call, so the page
+carries a fragment across the seam and not only streamed text.
+
+Returns an alist of the page the viewport showed `:live', the page it
+shows once the shell is re-read (`:refreshed', what a buffer switch
+does), the `:position' the live page reported for its header, and
+`:paged'.  Each page is the viewport's whole text, untrimmed, so seam
+whitespace counts."
+  (let* (;; The shell keeps a prompt at the buffer end for the whole turn
+         ;; and the steer renders above it.  Bound on rather than
+         ;; inherited, so this holds whichever way the default points.
+         (agent-shell-persistent-prompt-enabled t)
+         (shell-buffer (generate-new-buffer " *agent-shell-steer-viewport-test*"))
+         (viewport-buffer (get-buffer-create
+                           (concat (buffer-name shell-buffer)
+                                   agent-shell-viewport--suffix)))
+         (fake-process (start-process "fake-agent" shell-buffer "cat"))
+         (result nil))
+    (set-process-query-on-exit-flag fake-process nil)
+    ;; The default sentinel reports the exit into read-only comint output,
+    ;; and the failing sentinel aborts the whole run.
+    (set-process-sentinel fake-process #'ignore)
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                   (lambda () nil))
+                  ((symbol-function 'shell-maker--process) (lambda () fake-process))
+                  ((symbol-function 'shell-maker-busy) (lambda (&rest _) t)))
+          (with-current-buffer shell-buffer
+            (comint-mode)
+            (setq-local comint-prompt-regexp "Claude> ")
+            (setq-local shell-maker--config
+                        (make-shell-maker-config
+                         :name "agent"
+                         :prompt "Claude> "
+                         :prompt-regexp "Claude> "))
+            (setq major-mode 'agent-shell-mode)
+            (let ((state (list (cons :buffer shell-buffer)
+                               (cons :chunked-group-count 0)
+                               (cons :request-count 1)
+                               (cons :last-entry-type "agent_message_chunk")
+                               (cons :event-subscriptions nil)
+                               (cons :agent-config '((:shell-prompt . "Claude> "))))))
+              (setq-local agent-shell--state state)
+              ;; The prompt the user submitted, faced the way the shell faces
+              ;; its own, closed by a real marker.
+              (let ((inhibit-read-only t))
+                (goto-char (point-max))
+                (insert (propertize
+                         "Claude> "
+                         'font-lock-face '(agent-shell-prompt comint-highlight-prompt)
+                         'field 'output)
+                        "list the files"))
+              (set-marker (process-mark fake-process) (point-max))
+              (shell-maker-insert-end-of-prompt-marker)
+              ;; The viewport, in view mode on that interaction, which is
+              ;; what puts it in the way of the turn's live updates.
+              (with-current-buffer viewport-buffer
+                (agent-shell-viewport-view-mode)
+                (agent-shell-viewport--initialize :prompt "list the files"))
+              ;; The prompt the shell keeps at the buffer end for the turn.
+              (shell-maker--output-filter fake-process "\nClaude> ")
+              ;; The turn answering above it, mirrored into the viewport as
+              ;; it streams.
+              (agent-shell--update-text
+               :state state :block-id "answer" :text "Listing " :create-new t)
+              (when park-point
+                (goto-char (point-min))
+                (search-forward "Listing "))
+              (agent-shell-experimental--render-steered-prompt
+               :state state :prompt "just the filenames")
+              ;; The agent answering the steer, still inside the same turn.
+              (agent-shell--update-text
+               :state state :block-id "answer2" :text "a.el b.el" :create-new t)
+              (agent-shell--update-fragment
+               :state state :block-id "tool-1" :label-left "Command"
+               :label-right "ls" :body "a.el\nb.el" :create-new t)
+              (push (cons :position
+                          (with-current-buffer viewport-buffer
+                            agent-shell-viewport--position-cache))
+                    result)
+              (push (cons :live
+                          (with-current-buffer viewport-buffer
+                            (buffer-substring-no-properties (point-min) (point-max))))
+                    result)
+              (when page
+                (push (cons :paged (with-current-buffer viewport-buffer
+                                     (funcall page)))
+                      result))
+              ;; Switching to the shell and back re-reads the interaction at
+              ;; point, which is the steer's now that the turn renders under
+              ;; it.  Point sits in the output the user was reading.
+              (goto-char (point-max))
+              (search-backward "a.el b.el")
+              (push (cons :refreshed
+                          (with-current-buffer viewport-buffer
+                            (agent-shell-viewport-refresh)
+                            (buffer-substring-no-properties (point-min) (point-max))))
+                    result)
+              result)))
+      (when (process-live-p fake-process)
+        (delete-process fake-process))
+      (kill-buffer viewport-buffer)
+      (kill-buffer shell-buffer))))
+
+(ert-deftest agent-shell-experimental--steered-prompt-stays-on-its-turn-test ()
+  "A steer stays on the page of the turn it joined, live and on re-read.
+
+The shell renders the steer as a prompt of its own (see
+`agent-shell-experimental--steered-prompt-is-extractable-test'), but the
+viewport pages by turn (see `agent-shell--turns'): the steer's line and
+what the agent answers to it read on under the prompt that started the
+turn, where the live mirror already put them.  A re-read -- a buffer
+switch, paging -- has to rebuild the same page character for character,
+or what the user was reading changes under them when they switch away
+and back.
+
+Whole buffer text rather than trimmed pieces, so the seam between the
+interrupted answer and the steer's line, and the tool call mirrored after
+it, are held to the same shape both ways."
+  (dolist (park-point '(nil t))
+    (let* ((steered (agent-shell-tests--steer-with-viewport :park-point park-point))
+           (live (map-elt steered :live)))
+      (should (equal live (map-elt steered :refreshed)))
+      (should (string-prefix-p "list the files" live))
+      (should (string-match-p "Listing \n\nClaude> \\[steer\\] just the filenames\n\na\\.el b\\.el" live))
+      (should (string-match-p "Command" live))
+      (should (equal (map-elt steered :position)
+                     '((:current . 1) (:total . 1)))))))
+
+(ert-deftest agent-shell-experimental--steered-prompt-page-is-pageable-test ()
+  "Paging from a steered turn's page sees one page, wherever the shell's point sat.
+
+The paging commands take the current page from the shell's point
+\(`agent-shell-viewport--position' with `:force-refresh'), which a steer
+leaves on the interaction it interrupted.  Since that interaction and the
+steer are one turn, the page is the first and the newest both ways: back
+is refused as the first page, and forward as the last page."
+  (dolist (park-point '(nil t))
+    (let ((paged (map-elt
+                  (agent-shell-tests--steer-with-viewport
+                   :park-point park-point
+                   :page (lambda ()
+                           (list (condition-case err
+                                     (progn (agent-shell-viewport-previous-page) nil)
+                                   (user-error (cadr err)))
+                                 (condition-case err
+                                     (progn (agent-shell-viewport-next-page) nil)
+                                   (user-error (cadr err))))))
+                  :paged)))
+      (should (equal (nth 0 paged) "First page"))
+      (should (equal (nth 1 paged) "Last page")))))
+
+(cl-defun agent-shell-tests--insert-exchange (prompt response &key steered)
+  "Insert an exchange the way the shell renders one, at point.
+
+PROMPT and RESPONSE are its text.  STEERED marks the prompt as one
+steered into a running turn, the way
+`agent-shell-experimental--render-steered-prompt' does."
+  (insert (apply #'propertize "Claude> "
+                 'font-lock-face '(agent-shell-prompt comint-highlight-prompt)
+                 'field 'output
+                 (when steered '(agent-shell-steered-prompt t)))
+          prompt
+          (propertize "<shell-maker-end-of-prompt>" 'shell-maker--marker t)
+          response))
+
+(defmacro agent-shell-tests--with-turns-shell (&rest body)
+  "Run BODY in a bare shell buffer whose prompts `agent-shell--turns' can read."
+  (declare (indent 0) (debug t))
+  `(with-temp-buffer
+     (setq-local comint-prompt-regexp "Claude> ")
+     (setq-local shell-maker--config
+                 (make-shell-maker-config :name "agent" :prompt "Claude> "
+                                          :prompt-regexp "Claude> "))
+     (setq major-mode 'agent-shell-mode)
+     ,@body))
+
+(ert-deftest agent-shell--turns-groups-steers-into-their-turn-test ()
+  "A steered prompt and its answer fold into the turn it joined.
+
+The shell counts the steer as an exchange of its own; a turn keeps the
+submitted prompt, appends the steer's line and answer to the response,
+and records which exchanges it spans so positions can be mapped both
+ways."
+  (agent-shell-tests--with-turns-shell
+    (agent-shell-tests--insert-exchange "list the files" "\n\nListing \n\n")
+    (agent-shell-tests--insert-exchange "[steer] just the filenames" "\n\na.el b.el\n\n"
+                                        :steered t)
+    (agent-shell-tests--insert-exchange "[steer] sorted" "\n\na.el\nb.el\n\n"
+                                        :steered t)
+    (agent-shell-tests--insert-exchange "thanks" "\n\nSure.")
+    (let ((turns (agent-shell--turns)))
+      (should (= 2 (length turns)))
+      (let ((first (nth 0 turns)))
+        (should (equal (substring-no-properties (map-elt first :prompt)) "list the files"))
+        (should (equal (substring-no-properties (map-elt first :response))
+                       (concat "\n\nListing \n\n"
+                               "Claude> [steer] just the filenames\n\na.el b.el\n\n"
+                               "Claude> [steer] sorted\n\na.el\nb.el\n\n")))
+        (should (equal (map-elt first :exchanges) '(1 . 3)))
+        (should (= (map-elt first :position) (point-min))))
+      (let ((second (nth 1 turns)))
+        (should (equal (substring-no-properties (map-elt second :prompt)) "thanks"))
+        (should (equal (substring-no-properties (map-elt second :response)) "\n\nSure."))
+        (should (equal (map-elt second :exchanges) '(4 . 4)))))))
+
+(ert-deftest agent-shell--turns-without-steers-are-the-exchanges-test ()
+  "With nothing steered, turns and exchanges are the same list."
+  (agent-shell-tests--with-turns-shell
+    (agent-shell-tests--insert-exchange "one" "\n\n1\n\n")
+    (agent-shell-tests--insert-exchange "two" "\n\n2")
+    (should (equal (mapcar (lambda (turn)
+                             (cons (substring-no-properties (map-elt turn :prompt))
+                                   (substring-no-properties (map-elt turn :response))))
+                           (agent-shell--turns))
+                   '(("one" . "\n\n1\n\n") ("two" . "\n\n2"))))
+    (should (equal (mapcar (lambda (turn) (map-elt turn :exchanges))
+                           (agent-shell--turns))
+                   '((1 . 1) (2 . 2))))))
+
+(ert-deftest agent-shell--turn-position-counts-turns-test ()
+  "`agent-shell--turn-position' reports the turn point is in, out of all turns.
+
+Point anywhere in a steer's exchange counts as the turn it joined."
+  (agent-shell-tests--with-turns-shell
+    (agent-shell-tests--insert-exchange "list the files" "\n\nListing \n\n")
+    (agent-shell-tests--insert-exchange "[steer] just the filenames" "\n\na.el b.el\n\n"
+                                        :steered t)
+    (agent-shell-tests--insert-exchange "thanks" "\n\nSure.")
+    (goto-char (point-min))
+    (should (equal (agent-shell--turn-position) '((:current . 1) (:total . 2))))
+    (search-forward "a.el b.el")
+    (should (equal (agent-shell--turn-position) '((:current . 1) (:total . 2))))
+    (search-forward "Sure.")
+    (should (equal (agent-shell--turn-position) '((:current . 2) (:total . 2))))))
+
+(ert-deftest agent-shell--turn-spans-copy-no-text-test ()
+  "`agent-shell--turn-spans' finds the turns without copying their text.
+
+Counting turns, as `agent-shell--turn-position' does on every viewport
+page change, must not copy a long shell's whole history."
+  (agent-shell-tests--with-turns-shell
+    (agent-shell-tests--insert-exchange "list the files" "\n\nListing \n\n")
+    (agent-shell-tests--insert-exchange "[steer] just the filenames" "\n\na.el b.el\n\n"
+                                        :steered t)
+    (agent-shell-tests--insert-exchange "thanks" "\n\nSure.")
+    (let ((spans (agent-shell--turn-spans)))
+      (should (equal (mapcar (lambda (span) (map-elt span :exchanges)) spans)
+                     '((1 . 2) (3 . 3))))
+      (should (equal (mapcar (lambda (span) (map-elt span :position)) spans)
+                     (mapcar (lambda (turn) (map-elt turn :position))
+                             (agent-shell--turns))))
+      (dolist (span spans)
+        (should-not (assq :prompt span))
+        (should-not (assq :response span))))))
+
+(ert-deftest agent-shell--turn-at-index-matches-turns-test ()
+  "`agent-shell--turn-at-index' returns the turn `agent-shell--turns' lists."
+  (agent-shell-tests--with-turns-shell
+    (agent-shell-tests--insert-exchange "list the files" "\n\nListing \n\n")
+    (agent-shell-tests--insert-exchange "[steer] just the filenames" "\n\na.el b.el\n\n"
+                                        :steered t)
+    (agent-shell-tests--insert-exchange "thanks" "")
+    (let ((turns (agent-shell--turns)))
+      (should (equal (agent-shell--turn-at-index 1) (nth 0 turns)))
+      (should (equal (agent-shell--turn-at-index 2) (nth 1 turns)))
+      (should-not (map-elt (agent-shell--turn-at-index 2) :response))
+      (should-not (agent-shell--turn-at-index 3))
+      (should-not (agent-shell--turn-at-index 0)))))
 
 (ert-deftest agent-shell-experimental--steered-prompt-emits-input-submitted-test ()
   "A steered prompt announces itself as input the user submitted.
@@ -11501,6 +14903,633 @@ shell, so item navigation finds none of them here."
                ((symbol-function 'agent-shell-next-permission-button) #'ignore)
                ((symbol-function 'agent-shell-previous-permission-button) #'ignore))
        ,@body)))
+
+(cl-defun agent-shell-tests--prompt-send (&key disposition setting steerable
+                                               busy paused)
+  "Run `agent-shell--prompt-send' through its guards and report the path taken.
+
+DISPOSITION is the caller's explicit choice.  SETTING is `steer' or
+`queue', naming which of the two shipped functions
+`agent-shell-busy-submit-default-function' holds.  STEERABLE, BUSY and
+PAUSED are what `agent-shell--prompt-steerable-p', `shell-maker-busy' and
+`agent-shell--prompt-queue-paused-p' report.
+
+Runs the real `agent-shell--busy-submit' and the real
+`agent-shell-busy-submit-steer', so the setting reaches the dispatch the
+way a user's customization does.
+
+Returns `steered' (handed to the running turn, no fallback),
+`steered-or-queued' (handed over, queued if the agent will not take it),
+`queued' or `submitted'."
+  (let ((agent-shell-busy-submit-default-function
+         (pcase setting
+           ('steer #'agent-shell-busy-submit-steer)
+           ('queue #'agent-shell-busy-submit-queue)
+           (_ setting)))
+        taken)
+    (cl-letf (((symbol-function 'agent-shell--prompt-queue-migrate) #'ignore)
+              ((symbol-function 'agent-shell--prompt-steerable-p)
+               (lambda (&rest _) steerable))
+              ((symbol-function 'agent-shell--prompt-steer-confirmed-p)
+               (lambda (&rest _) t))
+              ((symbol-function 'shell-maker-busy) (lambda (&rest _) busy))
+              ((symbol-function 'agent-shell--prompt-queue-paused-p)
+               (lambda (&rest _) paused))
+              ((symbol-function 'agent-shell--prompt-steer)
+               (lambda (&rest _) (setq taken 'steered)))
+              ((symbol-function 'agent-shell--prompt-steer-or-queue)
+               (lambda (&rest _) (setq taken 'steered-or-queued)))
+              ((symbol-function 'agent-shell--prompt-queue-enqueue)
+               (lambda (&rest _) (setq taken 'queued)))
+              ((symbol-function 'agent-shell--insert-to-shell-buffer)
+               (lambda (&rest _) (setq taken 'submitted))))
+      (agent-shell--prompt-send :prompt "hi" :disposition disposition))
+    taken))
+
+(ert-deftest agent-shell--prompt-send-dispatch-test ()
+  "Test `agent-shell--prompt-send' picks a path from disposition and setting."
+  ;; An explicit disposition outranks the setting, both ways round, so a
+  ;; binding never depends on how the setting happens to be set.
+  (should (eq (agent-shell-tests--prompt-send
+               :disposition 'steer :setting 'queue :steerable t :busy t)
+              'steered))
+  (should (eq (agent-shell-tests--prompt-send
+               :disposition 'queue :setting 'steer :steerable t :busy t)
+              'queued))
+  ;; Explicit steer does not need the forgiving predicate: it errors from
+  ;; inside rather than quietly queueing.
+  (should (eq (agent-shell-tests--prompt-send
+               :disposition 'steer :setting 'queue :steerable nil :busy t)
+              'steered))
+  ;; Following the setting takes the forgiving path, which queues rather
+  ;; than interrupting when the agent will not take the prompt.
+  (should (eq (agent-shell-tests--prompt-send :setting 'steer :steerable t :busy t)
+              'steered-or-queued))
+  ;; An agent that cannot be steered never reaches the steering path.
+  (should (eq (agent-shell-tests--prompt-send :setting 'steer :steerable nil :busy t)
+              'queued))
+  (should (eq (agent-shell-tests--prompt-send :setting 'queue :steerable t :busy t)
+              'queued))
+  ;; Nothing running and nothing paused: send it.
+  (should (eq (agent-shell-tests--prompt-send :setting 'steer :steerable nil :busy nil)
+              'submitted))
+  ;; A paused queue means an untracked turn is still going even though the
+  ;; shell looks idle, so submitting would fire into a working agent.
+  (should (eq (agent-shell-tests--prompt-send
+               :setting 'steer :steerable nil :busy nil :paused 'detached-turn)
+              'queued)))
+
+(ert-deftest agent-shell--prompt-send-calls-a-custom-busy-function-test ()
+  "A plain send mid-turn runs whatever function the setting holds.
+
+`agent-shell-busy-submit-default-function' takes any function, not only
+the two shipped ones, so the dispatch has to call it rather than test it
+against a known symbol.  Reading it as \"steer or else queue\" would drop
+a custom function's prompt into the queue without ever running it."
+  (let (seen)
+    (let ((agent-shell-busy-submit-default-function
+           (lambda (prompt) (setq seen prompt))))
+      (cl-letf (((symbol-function 'agent-shell--prompt-queue-migrate) #'ignore)
+                ((symbol-function 'shell-maker-busy) (lambda (&rest _) t))
+                ((symbol-function 'agent-shell--prompt-queue-paused-p)
+                 (lambda (&rest _) nil))
+                ((symbol-function 'agent-shell--prompt-queue-enqueue)
+                 (lambda (&rest _) (setq seen 'queued)))
+                ((symbol-function 'agent-shell--insert-to-shell-buffer)
+                 (lambda (&rest _) (setq seen 'submitted))))
+        (agent-shell--prompt-send :prompt "hi")))
+    (should (equal seen "hi"))))
+
+(ert-deftest agent-shell--busy-submit-refuses-a-blank-prompt-test ()
+  "A blank mid-turn send is refused rather than steered or queued.
+
+Idle, shell-maker absorbs a blank submission.  Mid-turn nothing does, so
+it would go to the agent as an empty steer or sit in the queue."
+  (let ((agent-shell-busy-submit-default-function
+         (lambda (prompt) (error "Routed %S" prompt))))
+    (should (equal (condition-case err
+                       (agent-shell--busy-submit :prompt "  \n")
+                     (user-error (cadr err)))
+                   "Nothing to send"))
+    (should-error (agent-shell--busy-submit :prompt "hi"))))
+
+(ert-deftest agent-shell--prompt-steerable-p-test ()
+  "A plain send can steer wherever `agent-shell-prompt-steer' would.
+
+A shell blocked on a permission answer still has a turn to steer into,
+and so does a detached turn, which runs while the shell looks idle.
+Answering nil there queued the prompt behind a turn the explicit command
+steers into, so the same prompt joined the turn's page one way and opened
+a page of its own the other."
+  (dolist (case '((:busy t :status busy :supported t :paused nil :expect t)
+                  (:busy t :status blocked :supported t :paused nil :expect t)
+                  (:busy nil :status ready :supported t :paused detached-turn :expect t)
+                  (:busy t :status busy :supported nil :paused nil :expect nil)
+                  (:busy nil :status ready :supported t :paused nil :expect nil)
+                  (:busy nil :status ready :supported nil :paused detached-turn :expect nil)))
+    (cl-letf (((symbol-function 'shell-maker-busy)
+               (lambda (&rest _) (plist-get case :busy)))
+              ((symbol-function 'agent-shell-status)
+               (lambda (&rest _) (plist-get case :status)))
+              ((symbol-function 'agent-shell-steering-supported-p)
+               (lambda (&rest _) (plist-get case :supported)))
+              ((symbol-function 'agent-shell--prompt-queue-paused-p)
+               (lambda (&rest _) (plist-get case :paused))))
+      (should (eq (agent-shell--prompt-steerable-p) (plist-get case :expect))))))
+
+(ert-deftest agent-shell-busy-submit-steer-asks-a-blocked-shell-test ()
+  "A plain send into a blocked shell asks, as `agent-shell-prompt-steer' does.
+
+Yes steers.  No queues rather than cancelling, since the user asked to
+send a prompt and the queue is somewhere for it to go."
+  (dolist (case '((t steered-or-queued) (nil queued)))
+    (let (taken asked)
+      (cl-letf (((symbol-function 'agent-shell--prompt-steerable-p)
+                 (lambda (&rest _) t))
+                ((symbol-function 'agent-shell-status)
+                 (lambda (&rest _) 'blocked))
+                ((symbol-function 'y-or-n-p)
+                 (lambda (&rest _) (setq asked t) (car case)))
+                ((symbol-function 'agent-shell--prompt-steer-or-queue)
+                 (lambda (&rest _) (setq taken 'steered-or-queued)))
+                ((symbol-function 'agent-shell--prompt-queue-enqueue)
+                 (lambda (&rest _) (setq taken 'queued))))
+        (agent-shell-busy-submit-steer "hi"))
+      (should asked)
+      (should (eq taken (cadr case))))))
+
+(cl-defun agent-shell-tests--steer-or-queue (&key throws busy)
+  "Run `agent-shell--prompt-steer-or-queue' and report what became of the prompt.
+
+THROWS makes the send signal synchronously, as a dead client does, rather
+than answering with an outcome.  BUSY is what `shell-maker-busy' reports
+once the answer is handled.
+
+Returns an alist of the queued prompt, whether the queue was drained, and
+any error that escaped."
+  (let ((state (list (cons :prompt-queue-paused nil)
+                     (cons :pending-prompts nil)
+                     (cons :session (list (cons :id "sess-1")))))
+        queued drained escaped)
+    (cl-letf (((symbol-function 'agent-shell--state) (lambda (&rest _) state))
+              ((symbol-function 'agent-shell--echo) #'ignore)
+              ((symbol-function 'agent-shell-interrupt) #'ignore)
+              ((symbol-function 'agent-shell--update-fragment) #'ignore)
+              ((symbol-function 'shell-maker-busy) (lambda (&rest _) busy))
+              ((symbol-function 'agent-shell--expand-truncated-regions)
+               (lambda (text) text))
+              ((symbol-function 'agent-shell--prompt-content-blocks)
+               (lambda (text) (vector (list (cons 'type "text") (cons 'text text)))))
+              ((symbol-function 'agent-shell--prompt-queue-enqueue)
+               (cl-function (lambda (&key prompt &allow-other-keys)
+                              (setq queued prompt)
+                              (map-put! state :pending-prompts (list prompt)))))
+              ((symbol-function 'agent-shell--prompt-queue-process-next)
+               (lambda (&rest _) (setq drained t)))
+              ((symbol-function 'agent-shell--send-request)
+               (lambda (&rest args)
+                 (if throws
+                     (error "Process not running")
+                   (funcall (plist-get args :on-success)
+                            (list (cons 'outcome "failed")))))))
+      (condition-case error
+          (agent-shell--prompt-steer-or-queue :prompt "steer me")
+        (error (setq escaped (error-message-string error)))))
+    (list (cons :queued queued) (cons :drained drained) (cons :escaped escaped))))
+
+(ert-deftest agent-shell--prompt-steer-that-never-went-out-still-queues-test ()
+  "A send that signals synchronously must not take the prompt with it.
+
+`agent-shell--send-request' can signal before the request leaves: a dead
+client, or `acp-send-request' restarting one that fails to start.  The
+prompt never reached the agent, so a plain send -- which promises the
+prompt is never dropped -- has to fall back to the queue rather than let
+the error escape with the prompt still in it."
+  (let ((outcome (agent-shell-tests--steer-or-queue :throws t :busy t)))
+    (should (equal (map-elt outcome :queued) "steer me"))
+    (should-not (map-elt outcome :escaped))))
+
+(ert-deftest agent-shell--prompt-steer-strict-still-signals-a-failed-send-test ()
+  "Without a fallback the same failure is reported rather than swallowed.
+
+`agent-shell-prompt-steer' passes no ON-DECLINED, so it has nowhere to
+put the prompt and the caller must see why the send failed."
+  (let (escaped)
+    (cl-letf (((symbol-function 'agent-shell--state)
+               (lambda (&rest _) (list (cons :prompt-queue-paused nil)
+                                       (cons :session (list (cons :id "sess-1"))))))
+              ((symbol-function 'agent-shell--expand-truncated-regions)
+               (lambda (text) text))
+              ((symbol-function 'agent-shell--prompt-content-blocks)
+               (lambda (text) (vector (list (cons 'type "text") (cons 'text text)))))
+              ((symbol-function 'agent-shell--send-request)
+               (lambda (&rest _) (error "Process not running"))))
+      (condition-case error
+          (agent-shell-experimental--send-steering
+           :state (agent-shell--state) :prompt "steer me")
+        (error (setq escaped (error-message-string error)))))
+    (should (equal escaped "Process not running"))))
+
+(ert-deftest agent-shell--prompt-steer-declined-drains-an-idle-queue-test ()
+  "A prompt queued by a declined steer is sent, not left for a manual resume.
+
+The tracked turn can end while the steer is in flight, where the queue
+hook that would normally drain it saw the pause and did nothing.  By the
+time the decline arrives the shell is idle with nothing else coming, so
+the prompt would sit pending until `agent-shell-prompt-queue-resume'."
+  (let ((outcome (agent-shell-tests--steer-or-queue :busy nil)))
+    (should (equal (map-elt outcome :queued) "steer me"))
+    (should (map-elt outcome :drained)))
+  ;; Still running: the turn's own completion drains the queue, and
+  ;; submitting now would fire a prompt at a working agent.
+  (let ((outcome (agent-shell-tests--steer-or-queue :busy t)))
+    (should (equal (map-elt outcome :queued) "steer me"))
+    (should-not (map-elt outcome :drained))))
+
+(ert-deftest agent-shell--prompt-steer-or-queue-queues-a-declined-steer-test ()
+  "Test the forgiving path keeps a declined prompt instead of interrupting."
+  (let (queued interrupted)
+    (cl-letf (((symbol-function 'agent-shell--state) (lambda (&rest _) nil))
+              ((symbol-function 'agent-shell--echo) #'ignore)
+              ((symbol-function 'shell-maker-busy) (lambda (&rest _) t))
+              ((symbol-function 'agent-shell-interrupt)
+               (lambda (&rest _) (setq interrupted t)))
+              ((symbol-function 'agent-shell--prompt-queue-enqueue)
+               (cl-function (lambda (&key prompt &allow-other-keys)
+                              (setq queued prompt))))
+              ((symbol-function 'agent-shell-experimental--send-steering)
+               (cl-function
+                (lambda (&key on-declined &allow-other-keys)
+                  (funcall on-declined "failed" 'declined)))))
+      (agent-shell--prompt-steer-or-queue :prompt "hi"))
+    (should (equal queued "hi"))
+    ;; Unlike `agent-shell-prompt-steer', a plain send has somewhere else to
+    ;; put the prompt, so there is no reason to cancel the running turn.
+    (should-not interrupted)))
+
+(cl-defun agent-shell-tests--steer-pause (&key outcome request-failed paused)
+  "Steer a prompt, answer with OUTCOME, and return the pause left behind.
+
+REQUEST-FAILED answers the request with an error instead.  PAUSED is the
+pause already in place when the steer is sent."
+  (let ((state (list (cons :client nil)
+                     (cons :session (list (cons :id "sess-1")))
+                     (cons :request-count 0)
+                     (cons :last-entry-type nil)
+                     (cons :prompt-queue-paused paused)
+                     (cons :pending-prompts nil))))
+    (cl-letf (((symbol-function 'agent-shell--state) (lambda (&rest _) state))
+              ((symbol-function 'agent-shell--expand-truncated-regions)
+               (lambda (text) text))
+              ((symbol-function 'agent-shell--prompt-content-blocks)
+               (lambda (text) (vector (list (cons 'type "text") (cons 'text text)))))
+              ((symbol-function 'shell-maker-busy) (lambda (&rest _) nil))
+              ((symbol-function 'agent-shell--cancel-idle-timer) #'ignore)
+              ((symbol-function 'agent-shell-interrupt) #'ignore)
+              ((symbol-function 'agent-shell--update-fragment) #'ignore)
+              ((symbol-function 'agent-shell--insert-to-shell-buffer) #'ignore)
+              ((symbol-function 'agent-shell-experimental--render-steered-prompt)
+               #'ignore)
+              ((symbol-function 'agent-shell--send-request)
+               (lambda (&rest args)
+                 ;; The pause has to be in place before any answer arrives,
+                 ;; or a turn ending mid-request drains the queue into it.
+                 (should (eq (map-elt state :prompt-queue-paused) 'steering))
+                 (if request-failed
+                     (funcall (plist-get args :on-failure)
+                              '((message . "nope")) "raw")
+                   (funcall (plist-get args :on-success)
+                            (list (cons 'outcome outcome)))))))
+      (agent-shell-experimental--send-steering :state state :prompt "hi"))
+    (map-elt state :prompt-queue-paused)))
+
+(ert-deftest agent-shell-experimental--send-steering-settles-the-pause-test ()
+  "Test the steer outcome decides whether queued prompts may move again."
+  ;; The prompt joined the tracked turn, so that turn still reports its own
+  ;; end and the queue can go back to waiting on it.
+  (should-not (agent-shell-tests--steer-pause :outcome "injected"))
+  ;; Held: this turn is owned by no `session/prompt', so nothing marks the
+  ;; shell busy and nothing signals when it ends.  Only the user resumes.
+  (should (eq (agent-shell-tests--steer-pause :outcome "startedNewTurn")
+              'detached-turn))
+  ;; Nothing was consumed, so there is nothing to hold the queue back for.
+  (should-not (agent-shell-tests--steer-pause :outcome "failed"))
+  (should-not (agent-shell-tests--steer-pause :request-failed t))
+  ;; The agent handed the prompt back and it was submitted as its own turn.
+  (should-not (agent-shell-tests--steer-pause :outcome "promptRequired")))
+
+(ert-deftest agent-shell-experimental--send-steering-keeps-a-detached-hold-test ()
+  "Test a steer sent during a detached turn leaves that turn's hold in place.
+
+The shell looks idle while a detached turn runs, so an explicit steer
+can be sent then.  Settling its own pause to nil would release the hold
+the detached turn put on the queue, and the next drain would fire a
+queued prompt into the agent while it is still working."
+  (dolist (answer '((:outcome "injected")
+                    (:outcome "failed")
+                    (:request-failed t)))
+    (should (eq (apply #'agent-shell-tests--steer-pause :paused 'detached-turn answer)
+                'detached-turn))))
+
+(ert-deftest agent-shell-experimental--send-steering-declined-drains-an-idle-queue-test ()
+  "Test any declined steer drains a queue the ending turn left behind.
+
+The turn can end while the steer is in flight, where the drain on turn
+completion saw the pause and did nothing.  Every caller is exposed to
+this, not just a plain send: a steered pending prompt goes back on the
+queue when declined, and other prompts may be waiting behind it."
+  (dolist (case '((:answer (:outcome "failed") :busy nil :drained t)
+                  (:answer (:request-failed t) :busy nil :drained t)
+                  (:answer (:throws t) :busy nil :drained t)
+                  ;; The running turn's own completion drains it.
+                  (:answer (:outcome "failed") :busy t :drained nil)))
+    (let* ((answer (plist-get case :answer))
+           (drained nil)
+           (state (list (cons :client nil)
+                        (cons :session (list (cons :id "sess-1")))
+                        (cons :request-count 0)
+                        (cons :last-entry-type nil)
+                        (cons :prompt-queue-paused nil)
+                        (cons :pending-prompts (list "a")))))
+      (cl-letf (((symbol-function 'agent-shell--state) (lambda (&rest _) state))
+                ((symbol-function 'agent-shell--expand-truncated-regions)
+                 (lambda (text) text))
+                ((symbol-function 'agent-shell--prompt-content-blocks)
+                 (lambda (text) (vector (list (cons 'type "text") (cons 'text text)))))
+                ((symbol-function 'shell-maker-busy)
+                 (lambda (&rest _) (plist-get case :busy)))
+                ((symbol-function 'agent-shell--prompt-queue-process-next)
+                 (lambda (&rest _) (setq drained t)))
+                ((symbol-function 'agent-shell--send-request)
+                 (lambda (&rest args)
+                   (cond
+                    ((plist-get answer :throws) (error "Process not running"))
+                    ((plist-get answer :request-failed)
+                     (funcall (plist-get args :on-failure) '((message . "nope")) "raw"))
+                    (t (funcall (plist-get args :on-success)
+                                (list (cons 'outcome (plist-get answer :outcome)))))))))
+        (agent-shell-experimental--send-steering
+         :state state :prompt "hi" :on-declined #'ignore))
+      (should (eq drained (plist-get case :drained))))))
+
+(ert-deftest agent-shell-experimental--send-steering-overlapping-steers-test ()
+  "Test the pause holds until the last of several steers in flight answers.
+
+Two quick sends mid-turn put two steers in flight.  Settling on the first
+answer would free the queue while the second is still out, so a turn
+ending then drains a prompt into a new turn the second steer may start
+as well."
+  (dolist (case '(("injected" nil) ("startedNewTurn" detached-turn)))
+    (let* ((pending nil)
+           (state (list (cons :client nil)
+                        (cons :session (list (cons :id "sess-1")))
+                        (cons :request-count 0)
+                        (cons :last-entry-type nil)
+                        (cons :prompt-queue-paused nil)
+                        (cons :pending-prompts nil))))
+      (cl-letf (((symbol-function 'agent-shell--state) (lambda (&rest _) state))
+                ((symbol-function 'agent-shell--expand-truncated-regions)
+                 (lambda (text) text))
+                ((symbol-function 'agent-shell--prompt-content-blocks)
+                 (lambda (text) (vector (list (cons 'type "text") (cons 'text text)))))
+                ((symbol-function 'shell-maker-busy) (lambda (&rest _) nil))
+                ((symbol-function 'agent-shell--cancel-idle-timer) #'ignore)
+                ((symbol-function 'agent-shell--update-fragment) #'ignore)
+                ((symbol-function 'agent-shell-experimental--render-steered-prompt)
+                 #'ignore)
+                ((symbol-function 'agent-shell--send-request)
+                 (lambda (&rest args)
+                   (setq pending (append pending (list (plist-get args :on-success)))))))
+        (agent-shell-experimental--send-steering :state state :prompt "one")
+        (agent-shell-experimental--send-steering :state state :prompt "two")
+        (funcall (nth 0 pending) '((outcome . "injected")))
+        (should (eq (map-elt state :prompt-queue-paused) 'steering))
+        (funcall (nth 1 pending) (list (cons 'outcome (nth 0 case))))
+        (should (eq (map-elt state :prompt-queue-paused) (nth 1 case))))))
+  ;; A detached turn the first steer started still holds once the second
+  ;; steer, which joined some turn, answers.
+  (let* ((pending nil)
+         (state (list (cons :client nil)
+                      (cons :session (list (cons :id "sess-1")))
+                      (cons :request-count 0)
+                      (cons :last-entry-type nil)
+                      (cons :prompt-queue-paused nil)
+                      (cons :pending-prompts nil))))
+    (cl-letf (((symbol-function 'agent-shell--state) (lambda (&rest _) state))
+              ((symbol-function 'agent-shell--expand-truncated-regions)
+               (lambda (text) text))
+              ((symbol-function 'agent-shell--prompt-content-blocks)
+               (lambda (text) (vector (list (cons 'type "text") (cons 'text text)))))
+              ((symbol-function 'shell-maker-busy) (lambda (&rest _) nil))
+              ((symbol-function 'agent-shell--cancel-idle-timer) #'ignore)
+              ((symbol-function 'agent-shell--update-fragment) #'ignore)
+              ((symbol-function 'agent-shell-experimental--render-steered-prompt)
+               #'ignore)
+              ((symbol-function 'agent-shell--send-request)
+               (lambda (&rest args)
+                 (setq pending (append pending (list (plist-get args :on-success)))))))
+      (agent-shell-experimental--send-steering :state state :prompt "one")
+      (agent-shell-experimental--send-steering :state state :prompt "two")
+      (funcall (nth 0 pending) '((outcome . "startedNewTurn")))
+      (should (eq (map-elt state :prompt-queue-paused) 'steering))
+      (funcall (nth 1 pending) '((outcome . "injected")))
+      (should (eq (map-elt state :prompt-queue-paused) 'detached-turn)))))
+
+(ert-deftest agent-shell--prompt-queue-process-next-respects-the-pause-test ()
+  "Test a paused queue does not drain into a turn nothing here can see."
+  (with-temp-buffer
+    (setq major-mode 'agent-shell-mode)
+    (setq-local agent-shell--state
+                (list (cons :pending-prompts (list "a" "b"))
+                      (cons :prompt-queue-paused 'detached-turn)))
+    (let ((agent-shell-prompt-queue-merge nil)
+          (sent))
+      (cl-letf (((symbol-function 'agent-shell--insert-to-shell-buffer)
+                 (cl-function (lambda (&key text &allow-other-keys)
+                                (push text sent)))))
+        (agent-shell--prompt-queue-process-next)
+        (should-not sent)
+        (should (equal (map-elt agent-shell--state :pending-prompts) '("a" "b")))
+        ;; Released, so the next one goes out.
+        (map-put! agent-shell--state :prompt-queue-paused nil)
+        (agent-shell--prompt-queue-process-next)
+        (should (equal sent '("a")))
+        (should (equal (map-elt agent-shell--state :pending-prompts) '("b")))))))
+
+(ert-deftest agent-shell-prompt-queue-resume-clears-a-held-pause-test ()
+  "Test resuming releases a detached turn's hold but not a steer in flight."
+  (with-temp-buffer
+    (setq major-mode 'agent-shell-mode)
+    (setq-local agent-shell--state
+                (list (cons :pending-prompts (list "a"))
+                      (cons :prompt-queue-paused 'steering)))
+    (cl-letf (((symbol-function 'agent-shell--shell-buffer)
+               (lambda (&rest _) (current-buffer)))
+              ((symbol-function 'shell-maker-busy) (lambda (&rest _) nil))
+              ((symbol-function 'agent-shell--prompt-queue-process-next) #'ignore))
+      ;; A steer that has not answered yet settles the pause itself, and
+      ;; clearing it here would race that answer into an untracked turn.
+      (should (equal (condition-case error
+                         (agent-shell-prompt-queue-resume)
+                       (user-error (error-message-string error)))
+                     "Steer still pending"))
+      (should (eq (map-elt agent-shell--state :prompt-queue-paused) 'steering))
+      (map-put! agent-shell--state :prompt-queue-paused 'detached-turn)
+      (agent-shell-prompt-queue-resume)
+      (should-not (map-elt agent-shell--state :prompt-queue-paused)))))
+
+(ert-deftest agent-shell--prompt-queue-remove-at-reports-each-outcome-test ()
+  "Removing a pending prompt tells the three outcomes apart.
+
+Shares its splice with `agent-shell--prompt-queue-take-at' and differs
+only in announcing what happened, so a drained queue and one that shifted
+under us must still read differently: the first says the prompt is gone,
+the second that it was left alone."
+  (with-temp-buffer
+    (setq-local agent-shell--state (list (cons :pending-prompts (list "a" "b" "c"))))
+    (should (equal (agent-shell--prompt-queue-remove-at :index 1 :expected "b")
+                   "Prompt sent (2 pending)"))
+    (should (equal (map-elt agent-shell--state :pending-prompts) '("a" "c")))
+    ;; In range, but not the prompt we were told to remove.
+    (should (equal (agent-shell--prompt-queue-remove-at :index 1 :expected "moved")
+                   "Prompt queue changed; prompt left pending"))
+    (should (equal (map-elt agent-shell--state :pending-prompts) '("a" "c")))
+    ;; Past the end: the queue drained while we held the index.
+    (should (equal (agent-shell--prompt-queue-remove-at :index 9 :expected "a")
+                   "Prompt no longer pending"))
+    (should (equal (map-elt agent-shell--state :pending-prompts) '("a" "c")))))
+
+(ert-deftest agent-shell--prompt-queue-take-and-insert-test ()
+  "Test claiming a pending prompt and putting it back at its position."
+  (with-temp-buffer
+    (setq-local agent-shell--state (list (cons :pending-prompts (list "a" "b" "c"))))
+    (should (equal (agent-shell--prompt-queue-take-at :index 1 :expected "b") "b"))
+    (should (equal (map-elt agent-shell--state :pending-prompts) '("a" "c")))
+    ;; Back where it was, so a declined steer does not reorder the queue.
+    (agent-shell--prompt-queue-insert-at :index 1 :prompt "b")
+    (should (equal (map-elt agent-shell--state :pending-prompts) '("a" "b" "c")))
+    ;; A queue that shifted under us keeps its prompt rather than losing the
+    ;; wrong one.
+    (should-not (agent-shell--prompt-queue-take-at :index 1 :expected "moved"))
+    (should (equal (map-elt agent-shell--state :pending-prompts) '("a" "b" "c")))
+    (should-not (agent-shell--prompt-queue-take-at :index 9 :expected "b"))
+    ;; Out-of-range insertion clamps rather than erroring, since other queue
+    ;; edits can have shrunk it meanwhile.
+    (agent-shell--prompt-queue-insert-at :index 99 :prompt "z")
+    (should (equal (map-elt agent-shell--state :pending-prompts) '("a" "b" "c" "z")))))
+
+(cl-defun agent-shell-tests--queue-steer-at (&key declined)
+  "Steer the pending prompt at index 1, and return the queue left behind.
+
+DECLINED answers the steer with a decline rather than delivery."
+  (with-temp-buffer
+    (setq major-mode 'agent-shell-mode)
+    (setq-local agent-shell--state
+                (list (cons :pending-prompts (list "a" "b" "c"))
+                      (cons :prompt-queue-paused nil)))
+    (cl-letf (((symbol-function 'agent-shell--echo) #'ignore)
+              ((symbol-function 'shell-maker-busy) (lambda (&rest _) t))
+              ((symbol-function 'agent-shell--prompt-steerable-p)
+               (lambda (&rest _) t))
+              ((symbol-function 'agent-shell--prompt-steer)
+               (cl-function
+                (lambda (&key on-delivered on-declined &allow-other-keys)
+                  ;; Claimed before the agent is asked, so a turn ending
+                  ;; meanwhile cannot also submit it.
+                  (should (equal (map-elt agent-shell--state :pending-prompts)
+                                 '("a" "c")))
+                  (if declined
+                      (funcall on-declined "failed" 'declined)
+                    (funcall on-delivered 'injected))))))
+      (agent-shell--prompt-queue-steer-at :index 1 :prompt "b" :expected "b"))
+    (map-elt agent-shell--state :pending-prompts)))
+
+(ert-deftest agent-shell-viewport-compose-entry-clears-stale-disposition-test ()
+  "Test compose entry points that bypass `--show-buffer' reset the disposition.
+
+The disposition is `permanent-local', and with
+`agent-shell-prefer-viewport-interaction' a cancelled steer draft leaves
+the buffer alive with `steer' kept.  A plain reply, or editing a queued
+prompt, would then send as a steer."
+  (let ((shell-buffer (generate-new-buffer " *test-shell*"))
+        (agent-shell-prefer-viewport-interaction t))
+    (unwind-protect
+        (with-current-buffer shell-buffer
+          (setq major-mode 'agent-shell-mode)
+          (setq-local agent-shell--state
+                      (list (cons :pending-prompts (list "a"))))
+          (cl-letf (((symbol-function 'agent-shell-viewport--initialize)
+                     (lambda (&rest _) (erase-buffer)))
+                    ((symbol-function 'agent-shell-viewport--update-header)
+                     #'ignore)
+                    ((symbol-function 'agent-shell-viewport--position)
+                     (lambda (&rest _) nil))
+                    ((symbol-function 'agent-shell-viewport--shell-buffer)
+                     (lambda (&rest _) shell-buffer)))
+            (let ((viewport-buffer (agent-shell-viewport--buffer
+                                    :shell-buffer shell-buffer)))
+              (with-current-buffer viewport-buffer
+                (agent-shell-viewport-view-mode)
+                (setq agent-shell-viewport--compose-disposition 'steer)
+                (agent-shell-viewport--enter-compose-page)
+                (should-not agent-shell-viewport--compose-disposition)
+                (setq agent-shell-viewport--compose-disposition 'steer))
+              (agent-shell-viewport--prefill-edit
+               :shell-buffer shell-buffer :index 0 :text "a")
+              (with-current-buffer viewport-buffer
+                (should-not agent-shell-viewport--compose-disposition)))))
+      (kill-buffer shell-buffer)
+      (when-let ((vp (get-buffer " *test-shell* [viewport]")))
+        (kill-buffer vp)))))
+
+(ert-deftest agent-shell--prompt-queue-steer-at-test ()
+  "Test a queued prompt is neither lost nor run twice when steered."
+  ;; Taken by the agent, so the queue's copy goes.
+  (should (equal (agent-shell-tests--queue-steer-at) '("a" "c")))
+  ;; Declined, so it goes back where it was rather than being dropped.
+  (should (equal (agent-shell-tests--queue-steer-at :declined t) '("a" "b" "c"))))
+
+(ert-deftest agent-shell--prompt-queue-steer-at-leaves-a-shifted-queue-alone-test ()
+  "Test a queue that changed under us is not steered from."
+  (with-temp-buffer
+    (setq major-mode 'agent-shell-mode)
+    (setq-local agent-shell--state
+                (list (cons :pending-prompts (list "a" "b"))
+                      (cons :prompt-queue-paused nil)))
+    (should-error (agent-shell--prompt-queue-steer-at
+                   :index 1 :prompt "b" :expected "moved")
+                  :type 'user-error)
+    (should (equal (map-elt agent-shell--state :pending-prompts) '("a" "b")))))
+
+(ert-deftest agent-shell-viewport--compose-disposition-label-test ()
+  "Test the edit header names what the send key will actually do."
+  (dolist (case '((steer   t   "steer")
+                  ;; Sending will error rather than change method, so the
+                  ;; header says so instead of promising a queue.
+                  (steer   nil "steer unavailable")
+                  (queue   t   "queue")
+                  (queue   nil "queue")))
+    (cl-letf (((symbol-function 'agent-shell-viewport--shell-buffer)
+               (lambda (&rest _) (current-buffer)))
+              ((symbol-function 'agent-shell--prompt-steerable-p)
+               (lambda (&rest _) (nth 1 case))))
+      (should (equal (agent-shell-viewport--compose-disposition-label (nth 0 case))
+                     (nth 2 case)))))
+  ;; With no disposition of its own the draft follows the setting, and a
+  ;; plain send really does queue when a steer cannot be made.  A custom
+  ;; function is named \"send\": the header cannot know what it does, and
+  ;; saying \"queue\" would state a guess as fact.
+  (dolist (case `((,#'agent-shell-busy-submit-steer t   "steer")
+                  (,#'agent-shell-busy-submit-steer nil "queue")
+                  (,#'agent-shell-busy-submit-queue t   "queue")
+                  (,(lambda (_prompt) nil)          t   "send")))
+    (let ((agent-shell-busy-submit-default-function (nth 0 case)))
+      (cl-letf (((symbol-function 'agent-shell-viewport--shell-buffer)
+                 (lambda (&rest _) (current-buffer)))
+                ((symbol-function 'agent-shell--prompt-steerable-p)
+                 (lambda (&rest _) (nth 1 case))))
+        (should (equal (agent-shell-viewport--compose-disposition-label nil)
+                       (nth 2 case)))))))
 
 (ert-deftest agent-shell-next-item-walks-into-and-out-of-a-table ()
   "Next item enters a table at its first cell, walks it, then moves on."
@@ -12389,7 +16418,7 @@ A directory that does not exist is an error, rather than leaving
           (delete-directory passed-dir)
           (should-error (catch 'agent-shell-tests--started
                           (agent-shell--start :config config :cwd passed-dir))))
-      (dolist (dir (list passed-dir computed-dir))
+          (dolist (dir (list passed-dir computed-dir))
         (when (file-directory-p dir)
           (delete-directory dir))))))
 
@@ -12548,6 +16577,8 @@ unless the turn's end renders it there as well."
                      (setq captured-on-success (plist-get args :on-success))))
                   ((symbol-function 'agent-shell-viewport--buffer)
                    (lambda (&rest _) viewport-buffer))
+                  ((symbol-function 'agent-shell-viewport--showing-latest-p)
+                   (lambda (&rest _) t))
                   ((symbol-function 'agent-shell-viewport--initialize)
                    (lambda (&rest _)))
                   ((symbol-function 'agent-shell-viewport--update-header)
@@ -12758,6 +16789,80 @@ at or after point, which puts diagnostics from other lines at point."
       (with-temp-buffer
         (agent-shell-quick-prompt-yank)
         (should (equal (buffer-string) "killed text"))))))
+
+(ert-deftest agent-shell--render-deferred-markup-keeps-trailing-whitespace-hidden-test ()
+  "The turn-end image render must not re-expose the body's hidden tail.
+Rendering rewrites body chars and can drop the trailing-whitespace
+`invisible' marking applied on insert (see
+`agent-shell--render-markdown-body').  The deferred image pass is a
+render like any other: a body ending in image markup plus its padding
+must keep that padding hidden, or a block inserted below counts those
+newlines as separation and collapsing this body later joins its header
+with the next block's."
+  (let ((image-file (make-temp-file "agent-shell-test" nil ".svg")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _d) t))
+                  ((symbol-function 'image-supported-file-p) (lambda (_f) t))
+                  ((symbol-function 'create-image) (lambda (&rest _) '(image :fake t)))
+                  ((symbol-function 'image-flush) (lambda (&rest _) nil)))
+          (with-temp-buffer
+            (insert (format "![alt](%s)\n\n```sh\nls\n```\n\n" image-file))
+            (put-text-property (point-min) (point-max) 'agent-shell-ui-section 'body)
+            (agent-shell-ui--apply-trailing-whitespace-invisible (point-min) (point-max))
+            (agent-shell--render-deferred-markup)
+            (should-not (string-match-p "\n\\'" (agent-shell-tests--visible-text)))))
+      (delete-file image-file))))
+
+(defun agent-shell-tests--visible-text ()
+  "Return the current buffer's text with `invisible' chars removed."
+  (let ((pos (point-min))
+        (visible ""))
+    (while (< pos (point-max))
+      (let ((next (next-single-property-change pos 'invisible nil (point-max))))
+        (unless (get-text-property pos 'invisible)
+          (setq visible (concat visible
+                                (buffer-substring-no-properties pos next))))
+        (setq pos next)))
+    visible))
+
+(ert-deftest agent-shell-collapsed-member-keeps-next-header-on-own-line-test ()
+  "A collapsed member must not pull the next member's header onto its line.
+Rendering a fenced code block rewrites the body's tail with visible
+newlines, dropping the trailing-whitespace `invisible' marking.  A
+member inserted after that render then finds enough visible newlines
+and adds no padding of its own, so the only separator before its
+header is body text of the previous member.  That body text vanishes
+when the member is collapsed, joining both headers on one line."
+  (with-temp-buffer
+    (setq major-mode 'agent-shell-mode)
+    (setq-local comint-last-output-start (copy-marker (point-min)))
+    (let (;; This buffer holds no live prompt, and rendering above one is
+          ;; not what is under test: `agent-shell--update-fragment' would
+          ;; only signal (see
+          ;; `agent-shell--live-prompt-start-asserts-missing-prompt-test').
+          (agent-shell-persistent-prompt-enabled nil)
+          (state `((:buffer . ,(current-buffer))
+                   (:request-count . 1))))
+      ;; No viewport in this test; exercise the shell buffer path only.
+      (cl-letf (((symbol-function 'agent-shell-viewport--buffer) #'ignore))
+        (agent-shell--update-fragment
+         :state state :block-id "a"
+         :label-left "Command" :label-right "first command"
+         :body "```console\nls\nREADME.org\n```\n\n"
+         :expanded t
+         :group-id "grp" :group-label "Thought, run 2 commands")
+        (agent-shell--update-fragment
+         :state state :block-id "b"
+         :label-left "Command" :label-right "second command"
+         :group-id "grp" :group-label "Thought, run 2 commands")))
+    ;; Collapse the first member.
+    (let ((inhibit-read-only t))
+      (goto-char (map-elt (car (agent-shell-ui--group-children
+                                :group-qualified-id "1-grp"))
+                          :start))
+      (agent-shell-ui--toggle-fragment-at-point))
+    (should (string-match-p "first command\n"
+                            (agent-shell-tests--visible-text)))))
 
 (provide 'agent-shell-tests)
 ;;; agent-shell-tests.el ends here

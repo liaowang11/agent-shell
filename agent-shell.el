@@ -575,11 +575,25 @@ bullet, while a body of prose is untouched."
                                (not (get-text-property
                                      (1- (point-max))
                                      'agent-shell-markdown-table-source))))))
-            (agent-shell--render-markdown :complete t))))))
+            (agent-shell--render-markdown-body :complete t))))))
   ;; Rendering can resize text above the prompt, shifting any unsubmitted
   ;; input away from the undo entries recorded for it.
   (when (agent-shell--live-input-prompt-p comint-last-prompt)
     (agent-shell--reset-undo-history)))
+
+(cl-defun agent-shell--render-markdown-body (&key (render-images t) complete)
+  "Render the narrowed body region as markdown, keeping its tail hidden.
+
+The render rewrites body chars and can leave the region's trailing
+newlines visible (e.g. a fenced block's bottom padding), dropping the
+trailing-whitespace `invisible' marking applied on insert.  A block
+inserted below then counts those newlines as separation and skips its
+own padding, so collapsing this body later swallows the only newlines
+before the next block's header, joining both headers on one line.
+Re-hide the tail to restore the invariant.  RENDER-IMAGES and COMPLETE
+as in `agent-shell--render-markdown'."
+  (agent-shell--render-markdown :render-images render-images :complete complete)
+  (agent-shell-ui--apply-trailing-whitespace-invisible (point-min) (point-max)))
 
 (defcustom agent-shell-confirm-interrupt t
   "Whether to prompt for confirmation before interrupting.
@@ -1635,7 +1649,11 @@ through to `acp-make-client')."
         (cons :stream-render-pending nil)
         (cons :stream-render-timer nil)
         (cons :sleep-token nil)
+        (cons :out-of-turn-timer nil)
         (cons :active-requests nil)
+        (cons :prompt-queue-paused nil)
+        (cons :steers-in-flight 0)
+        (cons :steer-settles-to nil)
         (cons :pending-prompts nil)
         (cons :usage (list (cons :total-tokens 0)
                            (cons :input-tokens 0)
@@ -1647,6 +1665,19 @@ through to `acp-make-client')."
                            (cons :context-size 0)
                            (cons :cost-amount 0.0)
                            (cons :cost-currency nil)))))
+
+(defun agent-shell--ensure-state-key (state key)
+  "Make sure STATE carries KEY, adding it with a nil value when it does not.
+
+`map-put!' refuses to add a key an alist does not already have, so a
+shell built before KEY existed -- a live session across a package
+upgrade -- would fail on the first write to it.  `nconc' extends the
+alist in place, which keeps every reference to STATE seeing the addition.
+
+Return STATE."
+  (unless (assq key state)
+    (nconc state (list (cons key nil))))
+  state)
 
 (defvar-local agent-shell--state
     (agent-shell--make-state))
@@ -1732,19 +1763,24 @@ instead of being echoed into the transcript and rejected later.
 
 Submitting mid-turn hands the text to
 `agent-shell-busy-submit-default-function' and clears the input, which
-queues by default and drains when the turn ends.  Whether there is a
-prompt to submit from mid-turn is up to
+steers by default, so a turn going the wrong way can be corrected
+without waiting for it.  \"Mid-turn\" is
+`agent-shell--prompt-submittable-p' rather than `shell-maker-busy': a
+paused queue means an untracked turn is still running while the shell
+looks idle, and submitting then would fire a prompt at a working agent.
+Whether there is a prompt to submit from mid-turn is up to
 `agent-shell-persistent-prompt-enabled', but the routing does not depend
 on it: the same setting governs the viewport's compose buffer, which is
 there either way.
 
 With \\[universal-argument] prefix ARG, submit through
-`agent-shell-busy-submit-override-function' instead, which steers by
+`agent-shell-busy-submit-override-function' instead, which queues by
 default.  \\[agent-shell-submit-override] is bound to the same thing.
 
 With ARG at an empty prompt mid-turn, call
 `agent-shell-busy-submit-reroute-function' instead, which by default
-offers to steer the most recently queued prompt.
+offers to steer the most recently queued prompt when
+`agent-shell-busy-submit-default-function' queues.
 
 This owns the `agent-shell-submit' name because shell-maker's
 per-start aliasing is disabled (see the `:alias-commands nil' call in
@@ -1757,14 +1793,14 @@ per-start aliasing is disabled (see the `:alias-commands nil' call in
   (unless (or (map-nested-elt agent-shell--state '(:session :id))
               (eq agent-shell-session-strategy 'new-deferred))
     (user-error "Starting agent, please wait"))
-  (if (shell-maker-busy)
-      (if-let* ((prompt (agent-shell--prompt-input)))
-          (progn
-            (agent-shell--busy-submit :prompt prompt :override arg)
-            (agent-shell--clear-prompt-input))
-        (when (and arg agent-shell-busy-submit-reroute-function)
-          (funcall agent-shell-busy-submit-reroute-function)))
-    (shell-maker-submit)))
+  (if (agent-shell--prompt-submittable-p)
+      (shell-maker-submit)
+    (if-let* ((prompt (agent-shell--prompt-input)))
+        (progn
+          (agent-shell--busy-submit :prompt prompt :override arg)
+          (agent-shell--clear-prompt-input))
+      (when (and arg agent-shell-busy-submit-reroute-function)
+        (funcall agent-shell-busy-submit-reroute-function)))))
 
 (defun agent-shell-submit-override ()
   "Submit the current input through the override route.
@@ -1804,14 +1840,14 @@ by mistake can still be sent another way (steered by default)."
       (agent-shell--insert-to-shell-buffer :text text
                                            :shell-buffer shell-buffer))))
 
-(cl-defun agent-shell--display-viewport-when-ready (&key shell-buffer append override edit)
+(cl-defun agent-shell--display-viewport-when-ready (&key shell-buffer append context override edit disposition)
   "Show the viewport for SHELL-BUFFER, deferring until its session is ready.
 
 When SHELL-BUFFER uses the `prompt' session strategy and has no session id
 yet, wait for the `session-selected' event before showing the viewport.
 Otherwise the session picker `completing-read' races a visible compose
-buffer, which is confusing.  APPEND, OVERRIDE and EDIT are forwarded to
-`agent-shell-viewport--show-buffer'."
+buffer, which is confusing.  APPEND, CONTEXT, OVERRIDE, EDIT and
+DISPOSITION are forwarded to `agent-shell-viewport--show-buffer'."
   (if (and (eq (buffer-local-value 'agent-shell-session-strategy shell-buffer) 'prompt)
            (not (map-nested-elt (buffer-local-value 'agent-shell--state shell-buffer)
                                 '(:session :id))))
@@ -1821,9 +1857,11 @@ buffer, which is confusing.  APPEND, OVERRIDE and EDIT are forwarded to
        :on-event (agent-shell--preserving-display-override
                   (lambda (_event)
                     (agent-shell-viewport--show-buffer
-                     :append append :override override :edit edit :shell-buffer shell-buffer))))
+                     :append append :context context :override override :edit edit
+                     :disposition disposition :shell-buffer shell-buffer))))
     (agent-shell-viewport--show-buffer
-     :append append :override override :edit edit :shell-buffer shell-buffer)))
+     :append append :context context :override override :edit edit
+     :disposition disposition :shell-buffer shell-buffer)))
 
 (cl-defun agent-shell--dwim (&key config new-shell switch-to-shell)
   "Start or reuse an agent shell with DWIM behavior.
@@ -1860,7 +1898,7 @@ handles viewport mode detection, existing shell reuse, and project context."
                (text (agent-shell--context :shell-buffer shell-buffer)))
           (agent-shell--display-viewport-when-ready
            :shell-buffer shell-buffer
-           :append text)))
+           :context text)))
     (cond (switch-to-shell
            (let* ((shell-buffer (agent-shell--read-shell-buffer
                                  :prompt "Switch to shell: "))
@@ -3201,7 +3239,12 @@ See also `agent-shell-confirm-interrupt'."
             :client (map-elt (agent-shell--state) :client)
             :notification (acp-make-session-cancel-notification
                            :session-id (map-nested-elt (agent-shell--state) '(:session :id))
-                           :reason "User cancelled"))))
+                           :reason "User cancelled"))
+           ;; The cancel stops a turn a steer started too, so the queue no
+           ;; longer has a detached turn to wait on.  A steer still in
+           ;; flight settles the pause itself.
+           (when (eq (map-elt (agent-shell--state) :prompt-queue-paused) 'detached-turn)
+             (map-put! (agent-shell--state) :prompt-queue-paused nil))))
         (t
          ;; No session id means the agent is still bootstrapping, so there
          ;; is no turn to cancel.  Refuse exactly as `agent-shell-submit'
@@ -3526,9 +3569,218 @@ COMMAND, when present, may be a shell command string or an argv vector."
         ((null command) nil)
         (t (error "Unexpected tool-call command type: %S" (type-of command)))))
 
+(defun agent-shell--tool-call-content-items (content)
+  "Return tool call CONTENT as a list of items.
+
+CONTENT may arrive as a vector, list, or nil."
+  (cond ((vectorp content) (append content nil))
+        ((listp content) content)
+        (t nil)))
+
+(defun agent-shell--display-terminal-tool-call-p (&optional content meta)
+  "Return non-nil when CONTENT/META describes a display-only terminal.
+
+Some ACP agents render execute calls as display-only terminals: the full
+command lives in `title', `content' contains a terminal item, and streamed
+output arrives through `_meta.terminal_output' rather than `rawInput.command'."
+  (or (seq-some (lambda (item)
+                  (equal (map-elt item 'type) "terminal"))
+                (agent-shell--tool-call-content-items content))
+      (map-elt meta 'terminal_info)
+      (map-elt meta 'terminal_output)
+      (map-elt meta 'terminal_exit)))
+
+(defun agent-shell--terminal-tool-call-status
+    (status exit-code exit-signal &optional fallback)
+  "Return effective tool-call status from terminal exit data.
+
+A nonzero EXIT-CODE or EXIT-SIGNAL always means failure, even when STATUS
+reports completion.  Otherwise return STATUS, or FALLBACK when STATUS is nil."
+  (if (or exit-signal
+          (and exit-code (not (equal exit-code 0))))
+      "failed"
+    (or status fallback)))
+
+(defun agent-shell--tool-call-content-text (content)
+  "Render user-visible markdown from tool call CONTENT items.
+
+Each item's inner content block is rendered via
+`agent-shell--content-block-to-markdown', so image, resource_link, and
+embedded resource blocks render richly rather than being dropped when
+they carry no `text'."
+  (mapconcat #'identity
+             (seq-filter #'identity
+                         (mapcar (lambda (item)
+                                   (pcase (map-elt item 'type)
+                                     ("content" (when-let* ((block (map-elt item 'content)))
+                                                  (agent-shell--content-block-to-markdown block)))
+                                     ("text" (map-elt item 'text))
+                                     (_ nil)))
+                                 (agent-shell--tool-call-content-items content)))
+             "\n\n"))
+
+(defun agent-shell--format-console-block (text &optional lang)
+  "Return TEXT fenced as a code block tagged LANG, or nil when TEXT is empty.
+
+LANG defaults to \"console\".  The fence is made longer than any backtick
+run in TEXT so content that contains its own ``` fences (eg. command output
+or a file read that includes fenced code) cannot close the block early and
+leak literal fences."
+  (when (and (stringp text)
+             (not (string-empty-p text)))
+    (let ((fence (make-string (max 3 (1+ (agent-shell--longest-backtick-run text))) ?`)))
+      (concat fence (or lang "console") "\n"
+              text
+              (unless (string-suffix-p "\n" text)
+                "\n")
+              fence))))
+
+(defun agent-shell--join-non-empty-sections (&rest sections)
+  "Join non-empty SECTIONS with blank lines.
+
+Whitespace-only sections are discarded."
+  (mapconcat #'identity
+             (seq-filter (lambda (section)
+                           (and (stringp section)
+                                (not (string-empty-p (string-trim section)))))
+                         sections)
+             "\n\n"))
+
+(defun agent-shell--tool-call-command-for-body (tool-call)
+  "Return the command to display in TOOL-CALL's body, if any.
+
+Prefer the canonical `:command' value sourced from `rawInput.command'.  For
+display-only terminals, fall back to the full `:title' when no command was
+sent separately."
+  (or (map-elt tool-call :command)
+      (when (and (equal (map-elt tool-call :kind) "execute")
+                 (map-elt tool-call :display-terminal-p))
+        (when-let* ((title (map-elt tool-call :title))
+                    ((not (string-empty-p title))))
+          title))))
+
+(defun agent-shell--tool-call-body (tool-call)
+  "Build the rendered body for TOOL-CALL from saved state."
+  (let* ((saved-command (agent-shell--tool-call-command-for-body tool-call))
+         (command-block (agent-shell--format-console-block saved-command))
+         (tool-call-kind (map-elt tool-call :kind))
+         (saved-input (map-elt tool-call :raw-input))
+         (input-block (when (and (member tool-call-kind '(nil "other"))
+                                 saved-input
+                                 (not saved-command))
+                        (agent-shell--format-tool-call-input saved-input)))
+         (content-text (agent-shell--tool-call-content-text (map-elt tool-call :content)))
+         ;; Agents like pi-acp normalize `_meta.terminal_output' into
+         ;; `:content' via their notification adapter before this ever
+         ;; runs, so :terminal-output only fills a gap when content is
+         ;; still empty; otherwise it would repeat the same output.
+         (terminal-output-block
+          (when (string-empty-p content-text)
+            (agent-shell--format-console-block (map-elt tool-call :terminal-output))))
+         ;; Codex carries some tool output in `rawOutput.formatted_output'
+         ;; instead of ACP content blocks.  Keep that upstream-compatible
+         ;; fallback in the centralized renderer.
+         (raw-output-text
+          (when-let* ((raw-output (map-elt tool-call :raw-output)))
+            (agent-shell--tool-call-update-output-markdown
+             `((rawOutput . ,raw-output)))))
+         (output-text (or (and (not (string-empty-p content-text)) content-text)
+                          raw-output-text
+                          ""))
+         (diff-text (agent-shell--format-diffs-as-text (map-elt tool-call :diffs)))
+         (body-text (cond
+                     (diff-text
+                      (agent-shell--join-non-empty-sections
+                       output-text
+                       diff-text))
+                     ;; Read returns verbatim file content; fence it so
+                     ;; markdown-significant syntax in the file (#, ```, *)
+                     ;; renders literally instead of as headers/code/bold.
+                     ((and (equal tool-call-kind "read")
+                           (not (string-empty-p output-text)))
+                      (agent-shell--format-console-block
+                       output-text
+                       (file-name-extension (or (agent-shell--tool-call-path tool-call) ""))))
+                     (t output-text)))
+         (body (agent-shell--truncate-tool-lines
+                (agent-shell--join-non-empty-sections
+                 (or command-block input-block)
+                 terminal-output-block
+                 body-text))))
+    (unless (string-empty-p body)
+      body)))
+
 (defun agent-shell--active-requests-p (state)
   "Return non-nil if STATE has in-flight requests awaiting responses."
   (map-elt state :active-requests))
+
+(defvar agent-shell--render-above-prompt nil
+  "When non-nil, render fragments above the active prompt.
+Bound by `agent-shell--on-notification' while dispatching a
+`session/update' that arrived out of turn (after `end_turn') so
+`agent-shell--update-fragment' lands its content above the fresh
+prompt instead of inside the user's input region.")
+
+(defun agent-shell--session-bound-notification-p (acp-notification)
+  "Return non-nil if ACP-NOTIFICATION reports session request progress.
+
+These typically arrive while an agent request is in
+flight (`session/prompt', `session/load', or `session/push'), but
+may also arrive out of turn (e.g. background tasks streaming after
+`end_turn'); see `agent-shell--on-notification'."
+  (and (equal (map-elt acp-notification 'method) "session/update")
+       (member (map-nested-elt acp-notification '(params update sessionUpdate))
+               '("tool_call" "tool_call_update"
+                 "agent_thought_chunk" "agent_message_chunk"
+                 "user_message_chunk" "plan"))))
+
+(defvar agent-shell--out-of-turn-idle-seconds 2.0
+  "Quiet period, in seconds, before the out-of-turn activity indicator clears.
+Out-of-turn updates arrive after `end_turn' with no request in flight and carry
+no turn-completion signal, so the indicator is debounced off after this much
+silence rather than stopped on a terminal event.")
+
+(defun agent-shell--clear-out-of-turn-activity (state)
+  "Stop STATE's out-of-turn busy indicator unless a real turn is in flight.
+Runs on the debounce timer armed by `agent-shell--note-out-of-turn-activity'.
+A prompt submitted during the debounce window restarts the heartbeat and drops
+the timer, so the in-flight guard keeps that live turn's indicator running.
+
+The burst arrived after the turn's end already rendered its held-back
+markup, so a message ending in a list item (or table row, image, ...)
+would stay raw.  The quiet period is the burst's only end signal, so
+render that markup now, in the shell and its viewport."
+  (map-put! state :out-of-turn-timer nil)
+  (unless (agent-shell--active-requests-p state)
+    (agent-shell-heartbeat-stop :heartbeat (map-elt state :heartbeat))
+    (when-let* ((shell-buffer (map-elt state :buffer))
+                ((buffer-live-p shell-buffer)))
+      (with-current-buffer shell-buffer
+        (agent-shell--render-deferred-markup))
+      (when-let* ((viewport-buffer (agent-shell-viewport--buffer
+                                    :shell-buffer shell-buffer
+                                    :existing-only t)))
+        (with-current-buffer viewport-buffer
+          (when (derived-mode-p 'agent-shell-viewport-view-mode)
+            (agent-shell--render-deferred-markup)))))))
+
+(defun agent-shell--note-out-of-turn-activity (state)
+  "Raise STATE's busy indicator for an out-of-turn update and debounce it off.
+Background tasks (e.g. subagents) stream `session/update' notifications after
+`end_turn', when the normal heartbeat has already stopped.  Restart the
+heartbeat so the activity stays visible, and (re)arm a timer to clear it after
+`agent-shell--out-of-turn-idle-seconds' of silence; each further update pushes
+the timer back.  The timer runs with the busy indicator off too, since the
+quiet period is also when the burst's held-back markup renders."
+  (when-let* ((heartbeat (map-elt state :heartbeat)))
+    (when agent-shell-show-busy-indicator
+      (agent-shell-heartbeat-start :heartbeat heartbeat))
+    (when-let* ((timer (map-elt state :out-of-turn-timer))
+                ((timerp timer)))
+      (cancel-timer timer))
+    (map-put! state :out-of-turn-timer
+              (run-at-time agent-shell--out-of-turn-idle-seconds nil
+                           #'agent-shell--clear-out-of-turn-activity state))))
 
 (defun agent-shell--make-out-of-session-turn-notification-body (state acp-notification)
   "Build a fragment body for ACP-NOTIFICATION arriving out of turn using STATE."
@@ -4002,8 +4254,7 @@ No-op while that function has nothing to summarize (an empty group)."
     (agent-shell--update-fragment
      :state state
      :block-id group-id
-     :label-left label
-     :above-last-prompt (not (agent-shell--active-requests-p state)))))
+     :label-left label)))
 
 (cl-defun agent-shell--sync-activity-group-fold (&key state group-id namespace-id)
   "Leave GROUP-ID the only expanded activity group in STATE.
@@ -4038,9 +4289,47 @@ Clears STATE's `:expanded-activity-group'."
      :block-id (map-elt group :group-id))
     (map-put! state :expanded-activity-group nil)))
 
+(cl-defun agent-shell--render-tool-call-fragment (&key state tool-call-id)
+  "Render tool call TOOL-CALL-ID from STATE using the saved tool-call data."
+  (let* ((tool-call-labels (agent-shell-make-tool-call-label state tool-call-id))
+         (tool-call (map-nested-elt state `(:tool-calls ,tool-call-id)))
+         (group-id (agent-shell--activity-group-id state tool-call-id)))
+    (agent-shell--update-fragment
+     :state state
+     :block-id tool-call-id
+     :label-left (map-elt tool-call-labels :status)
+     :label-right (map-elt tool-call-labels :title)
+     :group-id group-id
+     :group-label agent-shell--activity-group-label
+     :group-expanded (agent-shell--activity-group-initial-expanded-p)
+     :body (agent-shell--tool-call-body tool-call)
+     :expanded agent-shell-tool-use-expand-by-default)
+    (agent-shell--refresh-activity-group-header state group-id)
+    (agent-shell--sync-activity-group-fold :state state :group-id group-id)))
+
 (cl-defun agent-shell--on-notification (&key state acp-notification)
   "Handle incoming ACP-NOTIFICATION using STATE."
   (map-put! state :last-activity-time (current-time))
+  ;; A turn-bound update arriving with no request in flight is an
+  ;; out-of-turn update: Claude has background tasks (e.g. subagents)
+  ;; that stream content after `end_turn'.  Bind
+  ;; `agent-shell--render-above-prompt' so the content lands above the
+  ;; fresh prompt instead of inside the user's input region; the
+  ;; `agent_message_chunk' branch also labels it.  Session-level
+  ;; updates (usage_update, session_info_update, etc.) are legitimate
+  ;; any time and unaffected.
+  (let ((agent-shell--render-above-prompt
+         (and (not (agent-shell--active-requests-p state))
+              (agent-shell--session-bound-notification-p acp-notification))))
+    (when agent-shell--render-above-prompt
+      (agent-shell--note-out-of-turn-activity state))
+    (agent-shell--dispatch-notification :state state :acp-notification acp-notification)))
+
+(cl-defun agent-shell--dispatch-notification (&key state acp-notification)
+  "Render ACP-NOTIFICATION into STATE's shell buffer.
+
+`agent-shell--on-notification' binds `agent-shell--render-above-prompt'
+around this call to reflect whether the update arrived out of turn."
   (cond ((equal (map-elt acp-notification 'method) "session/update")
          ;; Replayed user_message_chunks aren't followed by
          ;; shell-maker's end-of-prompt marker (no real
@@ -4112,66 +4401,69 @@ Clears STATE's `:expanded-activity-group'."
               :block-id (format "%s-agent_message_chunk"
                                 (or message-id (map-elt state :chunked-group-count)))
               :body content
-              :create-new new-message
-              ;; Out of turn (no prompt request in flight) lands the
-              ;; message above the fresh prompt rather than after it.
-              :above-last-prompt (not (agent-shell--active-requests-p state)))
+              :create-new new-message)
              (map-put! state :last-agent-message-id message-id))
            (map-put! state :last-entry-type "agent_message_chunk"))
           ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "tool_call")
-           (agent-shell--save-tool-call
-            state
-            (map-nested-elt acp-notification '(params update toolCallId))
-            (append (list (cons :title (cond
-                                        ((and (string= (map-nested-elt acp-notification '(params update title)) "Skill")
-                                              (map-nested-elt acp-notification '(params update rawInput command)))
-                                         (format "Skill: %s"
-                                                 (agent-shell--tool-call-command-to-string
-                                                  (map-nested-elt acp-notification '(params update rawInput command)))))
-                                        (t
-                                         (map-nested-elt acp-notification '(params update title)))))
-                          (cons :status (map-nested-elt acp-notification '(params update status)))
-                          (cons :kind (map-nested-elt acp-notification '(params update kind)))
-                          (cons :command (agent-shell--raw-input-command
-                                          (map-nested-elt acp-notification '(params update rawInput))))
-                          (cons :description (map-nested-elt acp-notification '(params update rawInput description)))
-                          (cons :content (map-nested-elt acp-notification '(params update content)))
-                          (cons :locations (map-nested-elt acp-notification '(params update locations)))
-                          (cons :raw-input (map-nested-elt acp-notification '(params update rawInput))))
-                    (when-let* ((diffs (agent-shell--make-diff-infos
-                                        :acp-tool-call (map-nested-elt acp-notification '(params update)))))
-                      (list (cons :diffs diffs)))))
+           (let* ((tool-call-id (map-nested-elt acp-notification '(params update toolCallId)))
+                  (content (map-nested-elt acp-notification '(params update content)))
+                  (meta (map-nested-elt acp-notification '(params update _meta)))
+                  (display-terminal-p (agent-shell--display-terminal-tool-call-p content meta))
+                  (terminal-output (map-nested-elt acp-notification '(params update _meta terminal_output data)))
+                  (terminal-exit-code (or (map-nested-elt acp-notification '(params update _meta terminal_exit exit_code))
+                                          (map-nested-elt acp-notification '(params update _meta terminal_exit exitCode))))
+                  (terminal-exit-signal (map-nested-elt acp-notification '(params update _meta terminal_exit signal)))
+                  (status
+                   (agent-shell--terminal-tool-call-status
+                    (map-nested-elt acp-notification '(params update status))
+                    terminal-exit-code
+                    terminal-exit-signal)))
+             (agent-shell--save-tool-call
+              state
+              tool-call-id
+              (append (list (cons :title (cond
+                                          ((and (string= (map-nested-elt acp-notification '(params update title)) "Skill")
+                                                (map-nested-elt acp-notification '(params update rawInput command)))
+                                           (format "Skill: %s"
+                                                   (agent-shell--tool-call-command-to-string
+                                                    (map-nested-elt acp-notification '(params update rawInput command)))))
+                                          (t
+                                           (map-nested-elt acp-notification '(params update title)))))
+                            (cons :status status)
+                            (cons :kind (map-nested-elt acp-notification '(params update kind)))
+                            (cons :command (agent-shell--raw-input-command
+                                            (map-nested-elt acp-notification '(params update rawInput))))
+                            (cons :description (map-nested-elt acp-notification '(params update rawInput description)))
+                            (cons :content content)
+                            (cons :locations (map-nested-elt acp-notification '(params update locations)))
+                            (cons :raw-input (map-nested-elt acp-notification '(params update rawInput))))
+                      (when display-terminal-p
+                        (list (cons :display-terminal-p t)))
+                      (when terminal-output
+                        (list (cons :terminal-output terminal-output)))
+                      (when (or terminal-exit-code terminal-exit-signal)
+                        (append (when terminal-exit-code
+                                  (list (cons :terminal-exit-code terminal-exit-code)))
+                                (when terminal-exit-signal
+                                  (list (cons :terminal-exit-signal terminal-exit-signal)))))
+                      (when-let* ((diffs (agent-shell--make-diff-infos
+                                          :acp-tool-call (map-nested-elt acp-notification '(params update)))))
+                        (list (cons :diffs diffs)))))
            (agent-shell--cancel-idle-timer)
            (agent-shell--emit-event
             :event 'tool-call-update
-            :data (list (cons :tool-call-id (map-nested-elt acp-notification '(params update toolCallId)))
-                        (cons :tool-call (map-nested-elt state (list :tool-calls (map-nested-elt acp-notification '(params update toolCallId)))))
+            :data (list (cons :tool-call-id tool-call-id)
+                        (cons :tool-call (map-nested-elt state (list :tool-calls tool-call-id)))
                         (cons :meta (map-nested-elt acp-notification '(params update _meta)))))
-           (let ((tool-call-labels (agent-shell-make-tool-call-label
-                                    state (map-nested-elt acp-notification '(params update toolCallId))))
-                 (group-id (agent-shell--activity-group-id
-                            state (map-nested-elt acp-notification '(params update toolCallId)))))
-             (agent-shell--update-fragment
-              :state state
-              :block-id (map-nested-elt acp-notification '(params update toolCallId))
-              :label-left (map-elt tool-call-labels :status)
-              :label-right (map-elt tool-call-labels :title)
-              :group-id group-id
-              :group-label agent-shell--activity-group-label
-              :group-expanded (agent-shell--activity-group-initial-expanded-p)
-              :expanded agent-shell-tool-use-expand-by-default
-              :above-last-prompt (not (agent-shell--active-requests-p state)))
-             (agent-shell--refresh-activity-group-header state group-id)
-             (agent-shell--sync-activity-group-fold :state state :group-id group-id)
+           (agent-shell--render-tool-call-fragment :state state :tool-call-id tool-call-id)
              ;; Display plan as markdown block if present
              (when (map-nested-elt acp-notification '(params update rawInput plan))
                (agent-shell--update-fragment
                 :state state
-                :block-id (concat (map-nested-elt acp-notification '(params update toolCallId)) "-plan")
+                :block-id (concat tool-call-id "-plan")
                 :label-left (propertize "Proposed plan" 'font-lock-face 'agent-shell-section-heading)
                 :body (agent-shell--format-plan (map-nested-elt acp-notification '(params update rawInput plan)))
-                :expanded t
-                :above-last-prompt (not (agent-shell--active-requests-p state)))))
+                :expanded t)))
            (map-put! state :last-entry-type "tool_call"))
           ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "agent_thought_chunk")
            (let* ((new-thought-p (not (equal (map-elt state :last-entry-type)
@@ -4325,45 +4617,79 @@ Clears STATE's `:expanded-activity-group'."
             :block-id "plan"
             :label-left (propertize "Plan" 'font-lock-face 'agent-shell-section-heading)
             :body (agent-shell--format-plan (map-nested-elt acp-notification '(params update entries)))
-            :expanded t
-            :above-last-prompt (not (agent-shell--active-requests-p state)))
+            :expanded t)
            (map-put! state :last-entry-type "plan"))
           ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "tool_call_update")
-           ;; Update stored tool call data with new status and content
-           (agent-shell--save-tool-call
-            state
-            (map-nested-elt acp-notification '(params update toolCallId))
-            (append (list (cons :status (map-nested-elt acp-notification '(params update status)))
-                          (cons :content (map-nested-elt acp-notification '(params update content))))
-                    ;; The initial tool_call notification often has a
-                    ;; generic title (eg. "grep", "bash", "Read").
-                    ;; The tool_call_update may have a more descriptive
-                    ;; title (eg. 'grep -i -n "tool" /path/to/file').
-                    ;; Upgrade to the more descriptive title when available.
-                    ;; See https://github.com/xenodium/agent-shell/issues/182
-                    ;; See https://github.com/xenodium/agent-shell/issues/309
-                    (when-let* ((new-title (map-nested-elt acp-notification '(params update title)))
-                                ((not (string-empty-p new-title))))
-                      (list (cons :title new-title)))
-                    (when-let* ((description (agent-shell--tool-call-command-to-string
-                                              (map-nested-elt acp-notification '(params update rawInput description)))))
-                      (list (cons :description description)))
-                    (when-let* ((command (agent-shell--raw-input-command
-                                          (map-nested-elt acp-notification '(params update rawInput)))))
-                      (list (cons :command command)))
-                    (when-let* ((raw-input (map-nested-elt acp-notification '(params update rawInput))))
-                      (list (cons :raw-input raw-input)))
-                    (when-let* ((locations (map-nested-elt acp-notification '(params update locations))))
-                      (list (cons :locations locations)))
-                    (when-let* ((diffs (agent-shell--make-diff-infos
-                                        :acp-tool-call (map-nested-elt acp-notification '(params update)))))
-                      (list (cons :diffs diffs)))))
+           (let* ((tool-call-id (map-nested-elt acp-notification '(params update toolCallId)))
+                  (old-tool-call (map-nested-elt state `(:tool-calls ,tool-call-id)))
+                  (content (map-nested-elt acp-notification '(params update content)))
+                  (meta (map-nested-elt acp-notification '(params update _meta)))
+                  (display-terminal-p (agent-shell--display-terminal-tool-call-p content meta))
+                  (new-terminal-output (map-nested-elt acp-notification '(params update _meta terminal_output data)))
+                  (terminal-output (when new-terminal-output
+                                     (concat (or (map-elt old-tool-call :terminal-output) "")
+                                             new-terminal-output)))
+                  (terminal-exit-code
+                   (or (map-nested-elt acp-notification
+                                       '(params update _meta terminal_exit exit_code))
+                       (map-nested-elt acp-notification
+                                       '(params update _meta terminal_exit exitCode))
+                       (map-elt old-tool-call :terminal-exit-code)))
+                  (terminal-exit-signal
+                   (or (map-nested-elt acp-notification
+                                       '(params update _meta terminal_exit signal))
+                       (map-elt old-tool-call :terminal-exit-signal)))
+                  (status
+                   (agent-shell--terminal-tool-call-status
+                    (map-nested-elt acp-notification '(params update status))
+                    terminal-exit-code
+                    terminal-exit-signal
+                    (map-elt old-tool-call :status))))
+             ;; Update stored tool call data with new status and content.
+             (agent-shell--save-tool-call
+              state
+              tool-call-id
+              (append (list (cons :status status)
+                            (cons :content content))
+                      ;; The initial tool_call notification often has a
+                      ;; generic title (eg. "grep", "bash", "Read").
+                      ;; The tool_call_update may have a more descriptive
+                      ;; title (eg. 'grep -i -n "tool" /path/to/file').
+                      ;; Upgrade to the more descriptive title when available.
+                      ;; See https://github.com/xenodium/agent-shell/issues/182
+                      ;; See https://github.com/xenodium/agent-shell/issues/309
+                      (when-let* ((new-title (map-nested-elt acp-notification '(params update title)))
+                                  ((not (string-empty-p new-title))))
+                        (list (cons :title new-title)))
+                      (when-let* ((description (agent-shell--tool-call-command-to-string
+                                                (map-nested-elt acp-notification '(params update rawInput description)))))
+                        (list (cons :description description)))
+                      (when-let* ((command (agent-shell--raw-input-command
+                                            (map-nested-elt acp-notification '(params update rawInput)))))
+                        (list (cons :command command)))
+                      (when-let* ((raw-input (map-nested-elt acp-notification '(params update rawInput))))
+                        (list (cons :raw-input raw-input)))
+                      (when-let* ((raw-output (map-nested-elt acp-notification '(params update rawOutput))))
+                        (list (cons :raw-output raw-output)))
+                      (when-let* ((locations (map-nested-elt acp-notification '(params update locations))))
+                        (list (cons :locations locations)))
+                      (when display-terminal-p
+                        (list (cons :display-terminal-p t)))
+                      (when terminal-output
+                        (list (cons :terminal-output terminal-output)))
+                      (when (or terminal-exit-code terminal-exit-signal)
+                        (append (when terminal-exit-code
+                                  (list (cons :terminal-exit-code terminal-exit-code)))
+                                (when terminal-exit-signal
+                                  (list (cons :terminal-exit-signal terminal-exit-signal)))))
+                      (when-let* ((diffs (agent-shell--make-diff-infos
+                                          :acp-tool-call (map-nested-elt acp-notification '(params update)))))
+                        (list (cons :diffs diffs)))))
            ;; OpenCode sends tool_call_update with the populated rawInput
            ;; after session/request_permission, so an open permission
            ;; dialog needs a re-render to surface the arguments.
            ;; See https://github.com/xenodium/agent-shell/issues/617
-           (when-let* ((tool-call-id (map-nested-elt acp-notification '(params update toolCallId)))
-                       (tool-call (map-nested-elt state (list :tool-calls tool-call-id)))
+           (when-let* ((tool-call (map-nested-elt state (list :tool-calls tool-call-id)))
                        ((map-elt tool-call :permission-request-id)))
              (agent-shell--update-fragment
               :state state
@@ -4380,108 +4706,47 @@ Clears STATE's `:expanded-activity-group'."
            (agent-shell--cancel-idle-timer)
            (agent-shell--emit-event
             :event 'tool-call-update
-            :data (list (cons :tool-call-id (map-nested-elt acp-notification '(params update toolCallId)))
-                        (cons :tool-call (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId)))))
+            :data (list (cons :tool-call-id tool-call-id)
+                        (cons :tool-call (map-nested-elt state `(:tool-calls ,tool-call-id)))
                         (cons :meta (map-nested-elt acp-notification '(params update _meta)))))
-           (let* ((diffs (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId)) :diffs)))
-                  (output (concat
-                           "\n\n"
-                           (agent-shell--tool-call-update-output-markdown
-                            (map-nested-elt acp-notification '(params update)))
-                           "\n\n"))
-                  (diff-text (agent-shell--format-diffs-as-text diffs))
-                  (body-text (agent-shell--truncate-tool-lines
-                              (if diff-text
-                                  (concat output "\n\n" diff-text)
-                                output)))
+           (let* ((tool-call (map-nested-elt state `(:tool-calls ,tool-call-id)))
+                  (body-text (or (agent-shell--tool-call-body tool-call) ""))
                   ;; Whether this update introduces a new tool call rather than
                   ;; editing an earlier one in place.  Captured before the
-                  ;; group-id helper assigns a group, so an in-place update
-                  ;; does not look new.
-                  (tool-newly-grouped
-                   (not (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId)) :group-id)))))
-             ;; Log tool call to transcript when completed or failed
-             (when (and (map-nested-elt acp-notification '(params update status))
-                        (member (map-nested-elt acp-notification '(params update status)) '("completed" "failed")))
+                  ;; renderer assigns a group, so an in-place update does not
+                  ;; look new.
+                  (tool-newly-grouped (not (map-elt tool-call :group-id))))
+             ;; Log the first terminal status, including failures inferred
+             ;; from terminal exit metadata when ACP omits a status.
+             (when (and (member status '("completed" "failed"))
+                        (not (map-elt tool-call :transcript-logged-p)))
                (agent-shell--append-transcript
                 :text (agent-shell--make-transcript-tool-call-entry
-                       :status (map-nested-elt acp-notification '(params update status))
-                       :title (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId)) :title))
-                       :kind (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId)) :kind))
-                       :description (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId)) :description))
-                       :command (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId)) :command))
+                       :status status
+                       :title (map-elt tool-call :title)
+                       :kind (map-elt tool-call :kind)
+                       :description (map-elt tool-call :description)
+                       :command (map-elt tool-call :command)
                        :parameters (agent-shell--extract-tool-parameters
-                                    (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId)) :raw-input)))
+                                    (map-elt tool-call :raw-input))
                        :output body-text)
-                :file-path agent-shell--transcript-file))
+                :file-path agent-shell--transcript-file)
+               (agent-shell--save-tool-call
+                state tool-call-id '((:transcript-logged-p . t))))
              ;; Hide permission after sending response.
              ;; Status is completed or failed so the user
              ;; likely selected one of: accepted/rejected/always.
              ;; Remove stale permission dialog.
-             (when (member (map-nested-elt acp-notification '(params update status))
-                           '("completed" "failed"))
+             (when (member status '("completed" "failed"))
                ;; block-id must be the same as the one used as
                ;; agent-shell--update-fragment param by "session/request_permission".
-               (agent-shell--delete-fragment :state state :block-id (format "permission-%s" (map-nested-elt acp-notification '(params update toolCallId)))))
-             (let* ((tool-call-labels (agent-shell-make-tool-call-label state (map-nested-elt acp-notification '(params update toolCallId))))
-                    (group-id (agent-shell--activity-group-id
-                               state (map-nested-elt acp-notification '(params update toolCallId))))
-                    (tool-call-id (map-nested-elt acp-notification '(params update toolCallId)))
-                    (saved-command (map-nested-elt state `(:tool-calls ,tool-call-id :command)))
-                    ;; Prepend fenced command to body for Bash-like
-                    ;; tools.
-                    (command-block (when saved-command
-                                     (concat "```console\n"
-                                             (agent-shell--truncate-tool-lines saved-command)
-                                             "\n```")))
-                    ;; For tools without a `command' parameter such
-                    ;; as MCP tools, render the input parameters
-                    ;; above the body so the user can inspect
-                    ;; them.  Standard tool kinds like "read" have
-                    ;; their parameters baked into the title, so we
-                    ;; only render parameters for non-standard tools
-                    ;; like MCP calls.
-                    (tool-call-kind (map-nested-elt state `(:tool-calls ,tool-call-id :kind)))
-                    (saved-input (map-nested-elt state `(:tool-calls ,tool-call-id :raw-input)))
-                    ;; A questionnaire's input is the questions themselves,
-                    ;; which the tool call's own `content' already spells out
-                    ;; in prose, so dumping it as JSON only repeats it.
-                    (input-block (when (and (member tool-call-kind '(nil "other"))
-                                            saved-input
-                                            (not saved-command)
-                                            (not (agent-shell-elicitation--questionnaire-p
-                                                  saved-input)))
-                                   (agent-shell--truncate-tool-lines
-                                    (agent-shell--format-tool-call-input saved-input)))))
-               (agent-shell--update-fragment
-                :state state
-                :block-id (map-nested-elt acp-notification '(params update toolCallId))
-                :label-left (map-elt tool-call-labels :status)
-                :label-right (map-elt tool-call-labels :title)
-                :group-id group-id
-                :group-label agent-shell--activity-group-label
-                :group-expanded (agent-shell--activity-group-initial-expanded-p)
-                :body (cond
-                       ;; A form is showing these questions interactively
-                       ;; just below, so repeating them here would ask twice.
-                       ((agent-shell-elicitation--pending-for-tool-call-p
-                         :state state :tool-call-id tool-call-id)
-                        "")
-                       (command-block
-                        (concat command-block "\n\n" (string-trim body-text)))
-                       (input-block
-                        (concat input-block "\n\n" (string-trim body-text)))
-                       (t
-                        (string-trim body-text)))
-                :expanded agent-shell-tool-use-expand-by-default
-                :above-last-prompt (not (agent-shell--active-requests-p state)))
-               (agent-shell--refresh-activity-group-header state group-id)
-               (agent-shell--sync-activity-group-fold :state state :group-id group-id))
+               (agent-shell--delete-fragment :state state :block-id (format "permission-%s" tool-call-id)))
+             (agent-shell--render-tool-call-fragment :state state :tool-call-id tool-call-id)
              ;; Only advance the run boundary when this update introduced a new
              ;; tool call (appended at the end).  An in-place update of an
              ;; earlier tool must not erase an intervening entry's boundary.
              (when tool-newly-grouped
-               (map-put! state :last-entry-type "tool_call_update"))))
+               (map-put! state :last-entry-type "tool_call_update")))))
           ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "available_commands_update")
            (map-put! state :available-commands (map-nested-elt acp-notification '(params update availableCommands)))
            (agent-shell--update-bootstrapping-fragment
@@ -5462,6 +5727,10 @@ For example, shut down ACP client."
     (map-put! (agent-shell--state) :set-config-options nil)
     ;; TODO: Use `map-put!' after 2026-12-07 (see `agent-shell--handle').
     (setf (map-elt agent-shell--state :init-finished) nil))
+  (when-let* ((timer (map-elt (agent-shell--state) :out-of-turn-timer))
+              ((timerp timer)))
+    (cancel-timer timer)
+    (map-put! (agent-shell--state) :out-of-turn-timer nil))
   (agent-shell-heartbeat-stop
    :heartbeat (map-elt (agent-shell--state) :heartbeat)))
 
@@ -5663,6 +5932,30 @@ With INCLUDE-PROJECT
             (when (string-search "\n" text)
               "…"))))
 
+(defun agent-shell--tool-call-path (tool-call)
+  "Return the file path TOOL-CALL operates on, if any.
+
+Prefers `rawInput.path'; falls back to the first `locations' entry.  Used
+to label tool calls whose `title' is just the generic kind name, as pi-acp
+does when it sends `title' \"read\" with the path only in
+`rawInput.path'/`locations'."
+  (or (map-nested-elt tool-call '(:raw-input path))
+      (map-elt (seq-first (map-elt tool-call :locations)) 'path)))
+
+(defun agent-shell--label-extends-p (short long)
+  "Return non-nil if LONG repeats SHORT, possibly with more words after it.
+
+Both are compared trimmed of whitespace and enclosing backticks.  SHORT
+must end at a word boundary in LONG, so \"Read\" does not match
+\"Readme update\".
+
+\"Fix bug\" and \"Fix bug (medium effort)\" -> t"
+  (let ((short (string-remove-prefix "`" (string-remove-suffix "`" (string-trim short))))
+        (long (string-remove-prefix "`" (string-remove-suffix "`" (string-trim long)))))
+    (and (string-prefix-p short long)
+         (or (= (length short) (length long))
+             (not (eq (char-syntax (aref long (length short))) ?w))))))
+
 (cl-defun agent-shell--fit-to-window-line (&key text buffer reserved)
   "Return TEXT ellipsized to fit on one line of BUFFER's window.
 
@@ -5715,12 +6008,20 @@ Returns propertized labels in :status and :title propertized."
                     ;; Strip kind prefix from title to avoid
                     ;; redundancy "[read] Read file.el" becomes
                     ;; "[read] file.el"
-                    (if (and (map-elt tool-call :kind)
-                             (string-match-p (concat "\\`" (regexp-quote
-                                                            (map-elt tool-call :kind)) " ")
-                                             (downcase text)))
-                        (string-trim-left (substring text (length (map-elt tool-call :kind))))
-                      text)))
+                    (let ((stripped (if (and (map-elt tool-call :kind)
+                                             (string-match-p (concat "\\`" (regexp-quote
+                                                                            (map-elt tool-call :kind)) " ")
+                                                             (downcase text)))
+                                        (string-trim-left (substring text (length (map-elt tool-call :kind))))
+                                      text)))
+                      ;; A title that merely repeats the kind (eg. "read" for
+                      ;; kind "read") carries no information beyond the status
+                      ;; label.  Use the file path instead when one is known.
+                      (if (equal (downcase (string-trim stripped))
+                                 (downcase (or (map-elt tool-call :kind) "")))
+                          (or (agent-shell--shorten-paths (agent-shell--tool-call-path tool-call))
+                              stripped)
+                        stripped))))
            (description (or (agent-shell--shorten-paths
                              (map-elt tool-call :description))
                             ;; Fall back to the first line of the command when
@@ -5737,8 +6038,14 @@ Returns propertized labels in :status and :title propertized."
            ;; Append a "+N -M" diff summary to edit titles.
            (stats (agent-shell--format-diffs-line-stats (map-elt tool-call :diffs)))
            (label (cond ((and title description
-                              (not (equal (string-remove-prefix "`" (string-remove-suffix "`" (string-trim title)))
-                                          (string-remove-prefix "`" (string-remove-suffix "`" (string-trim description))))))
+                              (agent-shell--label-extends-p description title))
+                         (agent-shell--propertize-tool-call-title
+                          :title title :kind (map-elt tool-call :kind)))
+                        ((and title description
+                              (agent-shell--label-extends-p title description))
+                         (agent-shell--propertize-tool-call-title
+                          :title description :kind (map-elt tool-call :kind)))
+                        ((and title description)
                          (concat
                           (agent-shell--propertize-tool-call-title
                            :title title :kind (map-elt tool-call :kind))
@@ -6098,6 +6405,11 @@ variable (see makunbound)"))
       (setq-local beginning-of-defun-function #'agent-shell--beginning-of-block)
       (setq-local end-of-defun-function #'agent-shell--end-of-block)
       (add-hook 'xref-backend-functions #'agent-shell-markdown-xref-backend nil t)
+      ;; Rendered code blocks carry their language's syntax table as a
+      ;; `syntax-table' text property, so sexp commands read a block's
+      ;; body with the block's syntax rather than this buffer's prose
+      ;; syntax.  See `agent-shell-markdown--apply-syntax-from'.
+      (setq-local parse-sexp-lookup-properties t)
       (agent-shell--update-header-and-mode-line)
       (add-hook 'kill-buffer-hook #'agent-shell--clean-up nil t)
       (add-hook 'kill-buffer-query-functions
@@ -6113,7 +6425,7 @@ variable (see makunbound)"))
       (add-hook 'shell-maker-finish-output-hook #'agent-shell--sync-status nil t)
       (agent-shell-ui-mode +1)
       (add-hook 'agent-shell-ui-post-expand-fragment-at-point-hook
-                #'agent-shell--render-markdown nil t)
+                #'agent-shell--render-markdown-body nil t)
       (agent-shell-completion--setup)
       (add-hook 'post-self-insert-hook #'agent-shell--continue-list-item nil t)
       (add-hook 'post-command-hook
@@ -6269,7 +6581,8 @@ variable (see makunbound)"))
               ;; Fragment deletion only makes sense when viewport is
               ;; displaying conversation, never while it's an active compose buffer.
               ((with-current-buffer viewport-buffer
-                 (derived-mode-p 'agent-shell-viewport-view-mode))))
+                 (and (derived-mode-p 'agent-shell-viewport-view-mode)
+                      (agent-shell-viewport--showing-latest-p)))))
     (with-current-buffer viewport-buffer
       (agent-shell-ui-delete-fragment :namespace-id (map-elt state :request-count) :block-id block-id :no-undo t)))
   (with-current-buffer (map-elt state :buffer)
@@ -6406,17 +6719,23 @@ CHUNK is an alist like:
    (:block-id . \"1-agent_message_chunk\")
    (:body . \"Hello world\")
    (:create-new . t)
-   (:above-last-prompt . nil))"
-  (agent-shell--update-fragment
-   :state state
-   :namespace-id (map-elt chunk :namespace-id)
-   :block-id (map-elt chunk :block-id)
-   :body (map-elt chunk :body)
-   :append t
-   :create-new (map-elt chunk :create-new)
-   :navigation 'never
-   :render-body-images t
-   :above-last-prompt (map-elt chunk :above-last-prompt)))
+   (:above-last-prompt . nil)
+   (:render-above-prompt . nil))
+
+Renders with the prompt placement the chunk arrived under, so an
+out-of-turn message lands above the prompt even when the render runs
+later from the timer."
+  (let ((agent-shell--render-above-prompt (map-elt chunk :render-above-prompt)))
+    (agent-shell--update-fragment
+     :state state
+     :namespace-id (map-elt chunk :namespace-id)
+     :block-id (map-elt chunk :block-id)
+     :body (map-elt chunk :body)
+     :append t
+     :create-new (map-elt chunk :create-new)
+     :navigation 'never
+     :render-body-images t
+     :above-last-prompt (map-elt chunk :above-last-prompt))))
 
 (defun agent-shell--flush-stream-render (state)
   "Render STATE's pending streamed text, if any."
@@ -6433,12 +6752,17 @@ CHUNK is an alist like:
 NAMESPACE-ID, CREATE-NEW, and ABOVE-LAST-PROMPT follow
 `agent-shell--update-fragment'.  Chunks for the same fragment are
 batched while `agent-shell--stream-render-interval' is non-nil.  A
-different fragment or CREATE-NEW flushes the previous batch first."
+different fragment or CREATE-NEW flushes the previous batch first.
+
+A batch keeps the prompt placement (`agent-shell--render-above-prompt')
+its chunks arrived under, for `agent-shell--render-streamed-chunk' to
+restore."
   (let ((chunk (list (cons :namespace-id namespace-id)
                      (cons :block-id block-id)
                      (cons :body body)
                      (cons :create-new create-new)
-                     (cons :above-last-prompt above-last-prompt)))
+                     (cons :above-last-prompt above-last-prompt)
+                     (cons :render-above-prompt agent-shell--render-above-prompt)))
         (pending (map-elt state :stream-render-pending)))
     (cond
      ((not agent-shell--stream-render-interval)
@@ -6511,7 +6835,8 @@ with GROUP-EXPANDED as the group's initial fold state."
                                 :shell-buffer (map-elt state :buffer)
                                 :existing-only t))
               ((with-current-buffer viewport-buffer
-                 (derived-mode-p 'agent-shell-viewport-view-mode))))
+                 (and (derived-mode-p 'agent-shell-viewport-view-mode)
+                      (agent-shell-viewport--showing-latest-p)))))
     (with-current-buffer viewport-buffer
       (let* ((buffer-undo-list t)
              (inhibit-read-only t)
@@ -6549,7 +6874,7 @@ with GROUP-EXPANDED as the group's initial fold state."
                 ;; rendered on expand via
                 ;; `agent-shell-ui-post-expand-fragment-at-point-hook'.
                 (unless (agent-shell-ui--body-invisible-p (point-min) (point-max))
-                  (agent-shell--render-markdown :render-images render-body-images))))
+                  (agent-shell--render-markdown-body :render-images render-body-images))))
             ;; Note: For now, we're skipping applying markdown
             ;; on left labels as they currently carry propertized text
             ;; for statuses (ie. boxed).
@@ -6583,11 +6908,15 @@ with GROUP-EXPANDED as the group's initial fold state."
            ;; Unlike `auto-scroll', also nil when the user scrolled the
            ;; window back while leaving point at the end.
            (follow-output (shell-maker--should-auto-scroll-p))
-           ;; Land the content above the active prompt.  Falls back to the
+           ;; Land the content above the active prompt, either because the
+           ;; caller asked (typical for notifications arriving after
+           ;; `end_turn') or via the dynamically bound
+           ;; `agent-shell--render-above-prompt'.  Falls back to the
            ;; normal in-line path when no live prompt sits at the buffer
            ;; end, which only happens with the persistent prompt off: with
            ;; it on, `agent-shell--live-prompt-start' signals instead.
-           (late-prompt-start (and above-last-prompt
+           (late-prompt-start (and (or above-last-prompt
+                                       agent-shell--render-above-prompt)
                                    (agent-shell--live-prompt-start)))
            (saved-point (agent-shell--position-for-restore
                          :position (point)
@@ -6620,50 +6949,68 @@ with GROUP-EXPANDED as the group's initial fold state."
                    (padding-end (map-nested-elt range '(:padding :end)))
                    (block-start (map-nested-elt range '(:block :start)))
                    (block-end (map-nested-elt range '(:block :end))))
-         (save-restriction
-           ;; TODO: Move this to shell-maker?
-           (let ((inhibit-read-only t))
-             ;; comint relies on field property to
-             ;; derive `comint-next-prompt'.
-             ;; Marking as field output to avoid false positives in
-             ;; `agent-shell-next-item' and `agent-shell-previous-item'.
-             (agent-shell--tag-untagged-output (or padding-start block-start)
-                                               (or padding-end block-end))
-             ;; Same for group header (mark as field output).
-             (when (map-elt range :group-header)
-               (agent-shell--tag-untagged-output
-                (map-nested-elt range '(:group-header :start))
-                (map-nested-elt range '(:group-header :end))))
-             ;; Apply markdown to body.  `inhibit-read-only' must
-             ;; wrap the render call too — chars in the body carry
-             ;; `read-only t' from `agent-shell-ui--insert-fragment',
-             ;; and `agent-shell-markdown' modifies buffer chars
-             ;; (unlike the overlay renderer which only adds overlays).
-             (when-let* ((body-start (map-nested-elt range '(:body :start)))
-                         (body-end (map-nested-elt range '(:body :end))))
-               (narrow-to-region body-start body-end)
-               ;; Skip rendering when body is collapsed; it will be
-               ;; rendered on expand via
-               ;; `agent-shell-ui-post-expand-fragment-at-point-hook'.
-               (unless (agent-shell-ui--body-invisible-p (point-min) (point-max))
-                 (agent-shell--render-markdown))
-               (widen))
-             ;;
-             ;; Note: For now, we're skipping applying markdown
-             ;; on left labels as they currently carry propertized text
-             ;; for statuses (ie. boxed).
-             ;;
-             ;; Apply markdown to right label.
-             (when-let* ((label-right-start (map-nested-elt range '(:label-right :start)))
-                         (label-right-end (map-nested-elt range '(:label-right :end))))
-               (narrow-to-region label-right-start label-right-end)
-               ;; Labels are replaced whole, never appended to, so
-               ;; nothing more is coming.
-               (agent-shell--render-markdown :render-images nil
-                                             :external-renderers nil
-                                             :complete t)
-               (widen))))
-         (run-hook-with-args 'agent-shell-section-functions range))))
+         ;; Markdown can change section lengths after `range' is
+         ;; returned.  Track the positions used after rendering.
+         (let ((tracked-ranges
+                (when agent-shell-section-functions
+                  (seq-keep (lambda (part)
+                              (when-let* ((start (map-nested-elt range (list part :start)))
+                                          (end (map-nested-elt range (list part :end))))
+                                (list part (copy-marker start) (copy-marker end t))))
+                            '(:padding :group-header :block :body
+                              :label-left :label-right)))))
+           (save-restriction
+             ;; TODO: Move this to shell-maker?
+             (let ((inhibit-read-only t))
+               ;; comint relies on field property to
+               ;; derive `comint-next-prompt'.
+               ;; Marking as field output to avoid false positives in
+               ;; `agent-shell-next-item' and `agent-shell-previous-item'.
+               (agent-shell--tag-untagged-output (or padding-start block-start)
+                                                 (or padding-end block-end))
+               ;; Same for group header (mark as field output).
+               (when (map-elt range :group-header)
+                 (agent-shell--tag-untagged-output
+                  (map-nested-elt range '(:group-header :start))
+                  (map-nested-elt range '(:group-header :end))))
+               ;; Apply markdown to body.  `inhibit-read-only' must
+               ;; wrap the render call too — chars in the body carry
+               ;; `read-only t' from `agent-shell-ui--insert-fragment',
+               ;; and `agent-shell-markdown' modifies buffer chars
+               ;; (unlike the overlay renderer which only adds overlays).
+               (when-let* ((body-start (map-nested-elt range '(:body :start)))
+                           (body-end (map-nested-elt range '(:body :end))))
+                 (narrow-to-region body-start body-end)
+                 ;; Skip rendering when body is collapsed; it will be
+                 ;; rendered on expand via
+                 ;; `agent-shell-ui-post-expand-fragment-at-point-hook'.
+                 (unless (agent-shell-ui--body-invisible-p (point-min) (point-max))
+                   (agent-shell--render-markdown-body))
+                 (widen))
+               ;;
+               ;; Note: For now, we're skipping applying markdown
+               ;; on left labels as they currently carry propertized text
+               ;; for statuses (ie. boxed).
+               ;;
+               ;; Apply markdown to right label.
+               (when-let* ((label-right-start (map-nested-elt range '(:label-right :start)))
+                           (label-right-end (map-nested-elt range '(:label-right :end))))
+                 (narrow-to-region label-right-start label-right-end)
+                 ;; Labels are replaced whole, never appended to, so
+                 ;; nothing more is coming.
+                 (agent-shell--render-markdown :render-images nil
+                                               :external-renderers nil
+                                               :complete t)
+                 (widen))
+               (dolist (tracked tracked-ranges)
+                 (let ((part (car tracked))
+                       (start (marker-position (cadr tracked)))
+                       (end (marker-position (caddr tracked))))
+                   (map-put! range part (list (cons :start start) (cons :end end)))))))
+           (dolist (tracked tracked-ranges)
+             (set-marker (cadr tracked) nil)
+             (set-marker (caddr tracked) nil))
+           (run-hook-with-args 'agent-shell-section-functions range)))))
       ;; Late-arrival inserts run under a narrow that ends at
       ;; `comint-last-prompt'.  The auto-scroll branch of
       ;; `shell-maker-with-auto-scroll-edit' goes to the narrowed
@@ -6689,8 +7036,9 @@ with GROUP-EXPANDED as the group's initial fold state."
     ;; Rendering above the prompt pushed any unsubmitted input down, so the
     ;; undo entries recorded for it now point at the shifted-down text.
     ;; Runs outside the `buffer-undo-list' binding above, which would
-    ;; otherwise swallow the reset.
-    (when above-last-prompt
+    ;; otherwise swallow the reset.  Same test as `late-prompt-start'.
+    (when (and (or above-last-prompt agent-shell--render-above-prompt)
+               (agent-shell--live-prompt-start))
       (agent-shell--reset-undo-history))))
 
 (cl-defun agent-shell--update-text (&key state namespace-id block-id text append create-new)
@@ -6712,7 +7060,8 @@ which mid-turn is past whatever the user is typing."
                                   :shell-buffer (map-elt state :buffer)
                                   :existing-only t))
                 ((with-current-buffer viewport-buffer
-                   (derived-mode-p 'agent-shell-viewport-view-mode))))
+                   (and (derived-mode-p 'agent-shell-viewport-view-mode)
+                        (agent-shell-viewport--showing-latest-p)))))
       (with-current-buffer viewport-buffer
         (let ((inhibit-read-only t))
           (agent-shell-ui-update-text
@@ -7046,6 +7395,23 @@ frame metrics, ...) is not rebuilt on every beat.")
               ((not (string-empty-p session-id))))
     (propertize session-id 'font-lock-face 'agent-shell-session-id)))
 
+(defun agent-shell--session-title-indicator (state)
+  "Return a propertized, single-line session title from STATE.
+Truncate titles wider than 50 display columns.
+
+  (agent-shell--session-title-indicator
+   \\='((:session . ((:title . \" Fix\\n headers \")))))
+  ;; => \"Fix headers\""
+  (when-let* ((title (map-nested-elt state '(:session :title)))
+              ((stringp title))
+              (normalized-title
+               (string-trim
+                (replace-regexp-in-string "[[:space:]]+" " " title)))
+              ((not (string-empty-p normalized-title))))
+    (propertize (truncate-string-to-width
+                 normalized-title 50 nil nil "...")
+                'font-lock-face 'agent-shell-session-title)))
+
 (defun agent-shell--face-foreground (face)
   "Return the foreground color for FACE, walking `:inherit' chains.
 FACE may be a face name symbol, an anonymous face plist (e.g. \\='(:foreground
@@ -7178,6 +7544,7 @@ defaulting to the frame width."
     (:mode-name . ,(agent-shell-get-mode-name state))
     (:more-config-option-count . ,(length (agent-shell--more-config-options state)))
     (:project-name . ,(agent-shell--project-name))
+    (:session-title . ,(agent-shell--session-title-indicator state))
     (:session-id . ,(agent-shell--session-id-indicator))
     (:width . ,(or width (frame-pixel-width)))
     (:font-height . ,(frame-char-height))
@@ -7307,106 +7674,100 @@ keeps entries fresh."
             (map-put! agent-shell--header-cache cache-key header)
             header)))))
 
+(defun agent-shell--header-menu-chunk (label face help binding menu)
+  "Return LABEL propertized with FACE as a clickable header chunk.
+
+HELP is the help-echo text, followed by BINDING's key description when
+non-nil.  MENU is the keymap bound to `mouse-1'."
+  (propertize label
+              'font-lock-face face
+              'help-echo (concat help (when binding
+                                        (propertize binding 'face 'agent-shell-key-binding)))
+              'mouse-face 'mode-line-highlight
+              'local-map (let ((map (make-sparse-keymap)))
+                           (define-key map [header-line down-mouse-1] #'ignore)
+                           (define-key map [header-line mouse-1] menu)
+                           map)))
+
+(defun agent-shell--header-join (parts separator)
+  "Join non-nil PARTS with SEPARATOR, or nil when no part is present.
+
+  (agent-shell--header-join \\='(\"Sonnet 5\" nil \"29k/200k (15%)\") \" · \")
+  ;; => \"Sonnet 5 · 29k/200k (15%)\""
+  (when-let* ((present (delq nil parts)))
+    (string-join present separator)))
+
+(defun agent-shell--text-header (header-model)
+  "Render HEADER-MODEL as a one-line text header.
+
+Text headers are cut off at the window's right edge, so segments run from
+the most to the least telling: position and status, agent, model, session
+mode, project, session ID and finally the session title.  Reasoning
+effort and context usage ride along with the model name, since all three
+describe how the agent is thinking.  The busy indicator trails
+everything, as it animates and must not shift the segments before it.
+
+  (agent-shell--text-header
+   \\='((:position . \"1/3\") (:status . \"Edit\")
+     (:buffer-name . \"Claude Code\") (:model-name . \"Sonnet 5\")
+     (:thought-level-name . \"think\") (:project-name . \"agent-shell\")
+     (:session-title . \"Fix headers\")))
+  ;; => \" 1/3 Edit ➤ Claude Code ➤ Sonnet 5 · think ➤ agent-shell ➤ Fix headers\""
+  (concat " "
+          (agent-shell--header-join
+           (list
+            (agent-shell--header-join (list (map-elt header-model :position)
+                                            (map-elt header-model :status))
+                                      " ")
+            (when (map-elt header-model :buffer-name)
+              (propertize (map-elt header-model :buffer-name)
+                          'font-lock-face 'agent-shell-buffer-name))
+            (agent-shell--header-join
+             (list (when (map-elt header-model :model-name)
+                     (agent-shell--header-menu-chunk
+                      (map-elt header-model :model-name)
+                      'agent-shell-model
+                      "Open LLM model menu "
+                      (map-nested-elt header-model '(:menu-keys :model))
+                      (agent-shell--mode-line-model-menu)))
+                   (when (map-elt header-model :thought-level-name)
+                     (agent-shell--header-menu-chunk
+                      (map-elt header-model :thought-level-name)
+                      'agent-shell-thought-level
+                      "Open thought level menu "
+                      (map-nested-elt header-model '(:menu-keys :thought-level))
+                      (agent-shell--mode-line-thought-level-menu)))
+                   (map-elt header-model :context-indicator))
+             " · ")
+            (agent-shell--header-join
+             (list (when (map-elt header-model :mode-name)
+                     (agent-shell--header-menu-chunk
+                      (map-elt header-model :mode-name)
+                      'agent-shell-session-mode
+                      "Open session mode menu "
+                      (map-nested-elt header-model '(:menu-keys :mode))
+                      (agent-shell--mode-line-mode-menu)))
+                   (when (> (map-elt header-model :more-config-option-count 0) 0)
+                     (agent-shell--header-menu-chunk
+                      (format "(+%d)" (map-elt header-model :more-config-option-count))
+                      'shadow
+                      "Open more session options"
+                      nil
+                      (agent-shell--mode-line-more-menu))))
+             " ")
+            (when (map-elt header-model :project-name)
+              (propertize (map-elt header-model :project-name)
+                          'font-lock-face 'agent-shell-session-directory))
+            (map-elt header-model :session-id)
+            (map-elt header-model :cost-indicator)
+            (map-elt header-model :session-title))
+           " ➤ ")
+          (map-elt header-model :busy-indicator-frame)))
+
 (defun agent-shell--render-header-model-uncached (header-model)
   "Render HEADER-MODEL to a header string without caching."
-  (let* ((key-hints (map-elt header-model :key-hints))
-         (menu-keys (map-elt header-model :menu-keys))
-         (model-binding (map-elt menu-keys :model))
-         (mode-binding (map-elt menu-keys :mode))
-         (thought-level-binding (map-elt menu-keys :thought-level))
-         (help-hint (seq-find (lambda (b)
-                                (equal (map-elt b :description) "Help"))
-                              key-hints))
-         (help-chunk (when help-hint
-                       (concat (propertize (map-elt help-hint :key)
-                                           'face 'agent-shell-key-binding)
-                               " "
-                               (map-elt help-hint :description))))
-         (text-header (format " %s%s%s%s%s%s ➤ %s%s%s%s%s%s"
-                              (cond
-                               ((and (map-elt header-model :position)
-                                     (map-elt header-model :status))
-                                (concat (map-elt header-model :position) " "
-                                        (map-elt header-model :status)
-                                        (when help-chunk (concat " " help-chunk))
-                                        " ➤ "))
-                               ((map-elt header-model :position)
-                                (concat (map-elt header-model :position)
-                                        (when help-chunk (concat " " help-chunk))
-                                        " ➤ "))
-                               (t ""))
-                              (propertize (map-elt header-model :buffer-name)
-                                          'font-lock-face 'agent-shell-buffer-name)
-                              (if (map-elt header-model :model-name)
-                                  (concat " ➤ " (propertize (map-elt header-model :model-name)
-                                                            'font-lock-face 'agent-shell-model
-                                                            'help-echo (concat "Open LLM model menu "
-                                                                               (when model-binding
-                                                                                 (propertize model-binding 'face 'agent-shell-key-binding)))
-                                                            'mouse-face 'mode-line-highlight
-                                                            'local-map (let ((map (make-sparse-keymap)))
-                                                                         (define-key map [header-line down-mouse-1] #'ignore)
-                                                                         (define-key map [header-line mouse-1]
-                                                                                     (agent-shell--mode-line-model-menu))
-                                                                         map)))
-                                "")
-                              (if (map-elt header-model :thought-level-name)
-                                  (concat " ➤ " (propertize (map-elt header-model :thought-level-name)
-                                                            'font-lock-face 'agent-shell-thought-level
-                                                            'help-echo (concat "Open thought level menu "
-                                                                               (when thought-level-binding
-                                                                                 (propertize thought-level-binding 'face 'agent-shell-key-binding)))
-                                                            'mouse-face 'mode-line-highlight
-                                                            'local-map (let ((map (make-sparse-keymap)))
-                                                                         (define-key map [header-line down-mouse-1] #'ignore)
-                                                                         (define-key map [header-line mouse-1]
-                                                                                     (agent-shell--mode-line-thought-level-menu))
-                                                                         map)))
-                                "")
-                              (if (map-elt header-model :mode-name)
-                                  (concat " ➤ " (propertize (map-elt header-model :mode-name)
-                                                            'font-lock-face 'agent-shell-session-mode
-                                                            'help-echo (concat "Open session mode menu "
-                                                                               (when mode-binding
-                                                                                 (propertize mode-binding 'face 'agent-shell-key-binding)))
-                                                            'mouse-face 'mode-line-highlight
-                                                            'local-map (let ((map (make-sparse-keymap)))
-                                                                         (define-key map [header-line down-mouse-1] #'ignore)
-                                                                         (define-key map [header-line mouse-1]
-                                                                                     (agent-shell--mode-line-mode-menu))
-                                                                         map)))
-                                "")
-                              (if (> (map-elt header-model :more-config-option-count 0) 0)
-                                  (concat " " (propertize (format "(+%d)" (map-elt header-model :more-config-option-count))
-                                                            'font-lock-face 'shadow
-                                                            'help-echo "Open more session options"
-                                                            'mouse-face 'mode-line-highlight
-                                                            'local-map (let ((map (make-sparse-keymap)))
-                                                                         (define-key map [header-line down-mouse-1] #'ignore)
-                                                                         (define-key map [header-line mouse-1]
-                                                                                     (agent-shell--mode-line-more-menu))
-                                                                         map)))
-                                "")
-                              (propertize (map-elt header-model :project-name) 'font-lock-face 'agent-shell-session-directory)
-                              (if (map-elt header-model :session-id)
-                                  (concat " ➤ " (map-elt header-model :session-id))
-                                "")
-                              (if (map-elt header-model :context-indicator)
-                                  (concat (if (> (length (map-elt header-model :context-indicator)) 1)
-                                              " ➤ "
-                                            " ")
-                                          (map-elt header-model :context-indicator))
-                                "")
-                              (if (map-elt header-model :cost-indicator)
-                                  (concat " ➤ " (map-elt header-model :cost-indicator))
-                                "")
-                              (if (and (map-elt header-model :status)
-                                       (not (map-elt header-model :position)))
-                                  (concat " ➤ " (map-elt header-model :status))
-                                "")
-                              (if (map-elt header-model :busy-indicator-frame)
-                                  (map-elt header-model :busy-indicator-frame)
-                                ""))))
+  (let ((key-hints (map-elt header-model :key-hints))
+        (text-header (agent-shell--text-header header-model)))
     (pcase agent-shell-header-style
       ((or 'none (pred null)) nil)
       ('text text-header)
@@ -8271,31 +8632,34 @@ Wraps `acp-send-request' so that REQUEST is pushed to
 
 CLIENT, REQUEST, BUFFER, ON-SUCCESS, ON-FAILURE, and SYNC are passed
 through to `acp-send-request'."
-  ;; Migrate state for sessions created before :active-requests existed.
-  ;; Without this, map-put! fails on mid-session package updates.
-  (unless (assq :active-requests state)
-    (nconc state (list (cons :active-requests nil))))
-  (map-put! state :active-requests
-            (cons request (map-elt state :active-requests)))
-  (acp-send-request
-   :client client
-   :request request
-   :buffer buffer
-   :on-success (lambda (acp-response)
-                 (map-put! state :active-requests
-                           (seq-remove (lambda (r)
-                                         (equal r request))
-                                       (map-elt state :active-requests)))
-                 (when on-success
-                   (funcall on-success acp-response)))
-   :on-failure (lambda (acp-error raw-message)
-                 (map-put! state :active-requests
-                           (seq-remove (lambda (r)
-                                         (equal r request))
-                                       (map-elt state :active-requests)))
-                 (when on-failure
-                   (funcall on-failure acp-error raw-message)))
-   :sync sync))
+  (agent-shell--ensure-state-key state :active-requests)
+  (let ((remove-request
+         (lambda ()
+           (map-put! state :active-requests
+                     (seq-remove (lambda (r)
+                                   (equal r request))
+                                 (map-elt state :active-requests))))))
+    (map-put! state :active-requests
+              (cons request (map-elt state :active-requests)))
+    ;; A request that never went out must not stay listed as in flight, or
+    ;; the shell reads as busy for the rest of the session.
+    (condition-case err
+        (acp-send-request
+         :client client
+         :request request
+         :buffer buffer
+         :on-success (lambda (acp-response)
+                       (funcall remove-request)
+                       (when on-success
+                         (funcall on-success acp-response)))
+         :on-failure (lambda (acp-error raw-message)
+                       (funcall remove-request)
+                       (when on-failure
+                         (funcall on-failure acp-error raw-message)))
+         :sync sync)
+      (error
+       (funcall remove-request)
+       (signal (car err) (cdr err))))))
 
 (cl-defun agent-shell--initiate-handshake (&key shell-buffer on-initiated)
   "Initiate ACP handshake with SHELL-BUFFER.
@@ -10473,6 +10837,14 @@ Does nothing if TITLE is empty or matches the current value."
              (not (string-empty-p title))
              (not (equal (map-nested-elt agent-shell--state '(:session :title)) title)))
     (map-put! (map-elt agent-shell--state :session) :title title)
+    (when (derived-mode-p 'agent-shell-mode)
+      (agent-shell--update-header-and-mode-line))
+    (when-let* ((viewport-buffer
+                 (agent-shell-viewport--buffer
+                  :shell-buffer (current-buffer)
+                  :existing-only t)))
+      (with-current-buffer viewport-buffer
+        (agent-shell-viewport--update-header)))
     (agent-shell--emit-event :event 'session-title-changed
                              :data (list (cons :title title)))))
 
@@ -10545,6 +10917,13 @@ reads the buffer's prompt capabilities."
       (agent-shell-heartbeat-start
        :heartbeat (map-elt agent-shell--state :heartbeat)))
 
+    ;; A real turn is starting; drop any out-of-turn debounce so it can't
+    ;; stop this turn's indicator mid-flight.
+    (when-let* ((timer (map-elt agent-shell--state :out-of-turn-timer))
+                ((timerp timer)))
+      (cancel-timer timer)
+      (map-put! agent-shell--state :out-of-turn-timer nil))
+
     (agent-shell--cancel-idle-timer)
     (agent-shell--emit-event :event 'input-submitted
                              :data (list (cons :prompt (substring-no-properties expanded-prompt))))
@@ -10568,9 +10947,10 @@ reads the buffer's prompt capabilities."
                                   :existing-only t)))
       (with-current-buffer viewport-buffer
         ;; Refresh the viewport to show the just-sent prompt, but only
-        ;; when it's displaying the conversation. Don't interrupt
-        ;; any potential prompt crafting (ie. edit mode).
-        (when (derived-mode-p 'agent-shell-viewport-view-mode)
+        ;; when it's displaying the latest conversation. Don't interrupt
+        ;; prompt crafting (ie. edit mode) or replace history.
+        (when (and (derived-mode-p 'agent-shell-viewport-view-mode)
+                   (agent-shell-viewport--showing-latest-p))
           (agent-shell-viewport--initialize
            :prompt prompt))))
 
@@ -10657,6 +11037,10 @@ reads the buffer's prompt capabilities."
                        (agent-shell--prompt-queue-display))
                       ;; Cancelled with nothing queued: nothing to ask.
                       ((not (map-elt (agent-shell--state) :pending-prompts)))
+                      ;; A paused queue sends nothing, so a yes would be
+                      ;; ignored.  Show how to resume it instead.
+                      ((agent-shell--prompt-queue-paused-p)
+                       (agent-shell--prompt-queue-display))
                       ((y-or-n-p (format "%s
 
 Continue?" (agent-shell--prompt-queue-summary)))
@@ -10794,15 +11178,200 @@ Returns a buffer object or nil."
   "Move point to the last interaction in the shell buffer."
   (when-let* ((shell-buffer (agent-shell--shell-buffer)))
     (with-current-buffer shell-buffer
-      (goto-char comint-last-input-start))))
+      ;; The last turn's submitted prompt (see `agent-shell--turns'), not
+      ;; the last prompt: a steer's prompt starts an exchange but not a
+      ;; turn.  `comint-last-input-start' is the fallback for a shell with
+      ;; no readable history.
+      (goto-char (or (map-elt (car (last (agent-shell--turn-spans))) :position)
+                     comint-last-input-start)))))
+
+(defun agent-shell--prompt-begin-position ()
+  "Return where the prompt of the interaction at point begins, or nil.
+
+Like `shell-maker--prompt-begin-position', but skips prompt-looking text
+inside a response.  `comint-prompt-regexp' is the agent's prompt string
+unanchored (for example \"Claude> \"), so a tool result echoing that
+string matches it and reports a prompt in the middle of a response.  Only
+prompts the shell rendered carry `comint-highlight-prompt', which is what
+`shell-maker--re-search-forward-prompt' keys off too."
+  (save-excursion
+    (let ((begin (ignore-errors (shell-maker--prompt-begin-position))))
+      (while (and begin
+                  (not (agent-shell--prompt-face-p
+                        (get-text-property begin 'font-lock-face))))
+        (goto-char begin)
+        ;; Strictly backwards, or not at all.  `comint-prompt-regexp' can
+        ;; match the empty string -- comint's own default is "^" -- and
+        ;; `re-search-backward' then answers with the position it started
+        ;; from, so without this the walk repeats that position forever.
+        (setq begin (when (and (re-search-backward comint-prompt-regexp nil t)
+                               (< (point) begin))
+                      (point))))
+      begin)))
+
+(defun agent-shell--steered-prompt-p (position)
+  "Return non-nil when the prompt beginning at POSITION was steered into a turn.
+`agent-shell-experimental--render-steered-prompt' marks the prompts it renders."
+  (get-text-property position 'agent-shell-steered-prompt))
+
+(defun agent-shell--turn-spans ()
+  "Return the shell's history as turns, oldest first, without their text.
+
+Like `agent-shell--turns', but each turn records only where it lies, so
+counting turns or finding one does not copy the whole history: on a
+long shell, copying every prompt and response with its properties takes
+over a second.  `agent-shell--turn-text' adds a span's text.
+
+A turn is a prompt the user submitted plus every prompt steered into the
+turn it started, up to the next submitted prompt.  The shell renders a
+steer as a prompt of its own, so `shell-maker--extract-history' and
+`shell-maker-history-position' count it as an exchange; the viewport shows
+the turn as one page, with each steer's line and answer reading on under
+the prompt that started it -- the shape the live mirror already gives it.
+
+Walks the buffer the way `shell-maker-history-position' does, counting an
+exchange wherever a prompt's chunk carries an end-of-prompt marker, so a
+turn's `:exchanges' index into that count.
+
+Each span is an alist:
+
+  ((:position . POSITION)          ; where the submitted prompt begins
+   (:exchanges . (FIRST . LAST))   ; one-based exchange indices it spans
+   (:bounds . BOUNDS))             ; per exchange, oldest first:
+                                   ; (PROMPT-START COMMAND-START
+                                   ;  MARKER-START MARKER-END NEXT-PROMPT)"
+  (let ((prompt-regexp (if shell-maker--config
+                           (shell-maker-prompt-regexp shell-maker--config)
+                         comint-prompt-regexp))
+        (index 0)
+        spans)
+    (save-excursion
+      (goto-char (point-min))
+      ;; `comint-prompt-regexp' can match the empty string -- comint's own
+      ;; default is "^" -- and a search that matches without moving would
+      ;; loop here forever, so such a regexp reads as no prompts at all.
+      (while (and (not (string-match-p prompt-regexp ""))
+                  (shell-maker--re-search-forward-prompt prompt-regexp)
+                  (> (point) (match-beginning 0)))
+        (let* ((prompt-start (match-beginning 0))
+               (command-start (point))
+               (next-prompt (save-excursion
+                              (if (shell-maker--re-search-forward-prompt prompt-regexp)
+                                  (match-beginning 0)
+                                (point-max))))
+               (end-marker (shell-maker--find-marker
+                            "<shell-maker-end-of-prompt>" next-prompt)))
+          (when end-marker
+            (setq index (1+ index))
+            (let ((bounds (list prompt-start command-start
+                                (car end-marker) (cdr end-marker) next-prompt)))
+              (if (and spans (agent-shell--steered-prompt-p prompt-start))
+                  (let ((span (car spans)))
+                    (setf (alist-get :bounds span)
+                          (append (alist-get :bounds span) (list bounds)))
+                    (setcdr (alist-get :exchanges span) index))
+                (push (list (cons :position prompt-start)
+                            (cons :exchanges (cons index index))
+                            (cons :bounds (list bounds)))
+                      spans))))
+          ;; Always forward: NEXT-PROMPT is at or past point.
+          (goto-char (max next-prompt (point))))))
+    (nreverse spans)))
+
+(defun agent-shell--turn-text (span)
+  "Return SPAN (see `agent-shell--turn-spans') with its text added.
+
+The result is a turn as `agent-shell--turns' describes it.  Prompts and
+responses are raw: the viewport's own trimming keeps display padding."
+  (pcase-let* ((`(,first . ,steers) (map-elt span :bounds))
+               (`(,_ ,command-start ,marker-start ,marker-end ,next-prompt) first)
+               (command (buffer-substring command-start marker-start))
+               (response (apply #'concat
+                                (buffer-substring marker-end next-prompt)
+                                (mapcar (pcase-lambda (`(,prompt-start ,_ ,marker-start
+                                                                       ,marker-end ,next-prompt))
+                                          ;; The steer's prompt string and line as
+                                          ;; rendered, then its answer, so the page
+                                          ;; reads as the live mirror did.
+                                          (concat (buffer-substring prompt-start marker-start)
+                                                  (buffer-substring marker-end next-prompt)))
+                                        steers))))
+    (append (list (cons :prompt (unless (string-empty-p command) command))
+                  (cons :response (unless (string-empty-p response) response)))
+            span)))
+
+(defun agent-shell--turns ()
+  "Return the shell's history as turns, oldest first.
+
+See `agent-shell--turn-spans' for what a turn is.  This copies every
+turn's text; callers that need one turn, or only positions, should use
+`agent-shell--turn-spans' and `agent-shell--turn-text' instead.
+
+Each turn is an alist:
+
+  ((:prompt . PROMPT)              ; the submitted prompt, or nil if empty
+   (:response . RESPONSE)          ; its response, then each steer's prompt
+                                   ; line and response, or nil if empty
+   (:position . POSITION)          ; where the submitted prompt begins
+   (:exchanges . (FIRST . LAST))   ; one-based exchange indices it spans
+   (:bounds . BOUNDS))             ; see `agent-shell--turn-spans'"
+  (mapcar #'agent-shell--turn-text (agent-shell--turn-spans)))
+
+(defun agent-shell--turn-at-index (index)
+  "Return the turn at one-based INDEX (see `agent-shell--turns'), or nil."
+  (when-let* (((> index 0))
+              (span (nth (1- index) (agent-shell--turn-spans))))
+    (agent-shell--turn-text span)))
+
+(defun agent-shell--turn-position ()
+  "Return the shell's position in history as turns.
+
+Like `shell-maker-history-position', an alist with `:current' and
+`:total', but counting turns (see `agent-shell--turns'): point anywhere in
+a steer's exchange is in the turn the steer joined.  Nil with no history."
+  (when-let* ((position (shell-maker-history-position))
+              (turns (agent-shell--turn-spans)))
+    (let* ((exchange (map-elt position :current))
+           (current (or (seq-position
+                         turns exchange
+                         (lambda (turn exchange)
+                           (let ((span (map-elt turn :exchanges)))
+                             (<= (car span) exchange (cdr span)))))
+                        (1- (length turns)))))
+      (list (cons :current (1+ current))
+            (cons :total (length turns))))))
+
+(defun agent-shell--turn-begin-position ()
+  "Return where the turn at point begins, or nil.
+
+The prompt the user submitted, not a steer's: with point in a steer's
+exchange, `agent-shell--prompt-begin-position' answers with the steer's
+prompt, so walk back to the prompt that started the turn."
+  (save-excursion
+    (let ((begin (agent-shell--prompt-begin-position)))
+      (while (and begin
+                  (> begin (point-min))
+                  (agent-shell--steered-prompt-p begin))
+        (goto-char (1- begin))
+        ;; Strictly backwards, or not at all, so a search that answers
+        ;; with the same prompt cannot loop.
+        (setq begin (let ((earlier (agent-shell--prompt-begin-position)))
+                      (and earlier (< earlier begin) earlier))))
+      begin)))
 
 (defun agent-shell--shell-response-start ()
-  "Return where the response of the interaction at point begins.
-Return nil when point is not on an interaction with a response.  The
-position sits right after the `<shell-maker-end-of-prompt>' delimiter, so
-it aligns with the start of the response text copied into the viewport."
+  "Return where the response of the turn at point begins.
+Return nil when point is not on a turn with a response.  The position
+sits right after the first `<shell-maker-end-of-prompt>' delimiter of the
+turn, so it aligns with the start of the response text copied into the
+viewport.  Past a steer, the shell holds the steer's own delimiter text
+and the viewport does not, so offsets from here into the viewport are
+exact up to the first steer and a little long after it."
   (save-excursion
-    (when-let* ((begin (ignore-errors (shell-maker--prompt-begin-position)))
+    ;; No real prompt at or before point means point sits above the first
+    ;; interaction, in the welcome message, where searching forward from
+    ;; point still reaches the first response.
+    (when-let* ((begin (or (agent-shell--turn-begin-position) (point)))
                 ;; Located by property rather than by text: an agent quoting
                 ;; the delimiter back writes the same characters without it,
                 ;; and the response would then appear to start mid-sentence.
@@ -10829,13 +11398,48 @@ characters into the response returns:
 
 (defun agent-shell-interaction-at-point ()
   "Return the interaction at point in the shell buffer.
-Result is of the form ((:prompt . PROMPT) (:response . RESPONSE))."
+
+In the form:
+
+  ((:prompt . PROMPT)
+   (:response . RESPONSE))."
   (when-let* ((shell-buffer (agent-shell--shell-buffer))
-              (result (with-current-buffer shell-buffer
-                        (or (shell-maker--command-and-response-at-point :trimmed nil)
-                            (shell-maker-next-command-and-response t :trimmed nil)))))
-    `((:prompt . ,(car result))
-      (:response . ,(cdr result)))))
+              (interaction (with-current-buffer shell-buffer
+                             (let* ((on-live-prompt (and comint-last-input-start
+                                                         (>= (point) comint-last-input-start)))
+                                    ;; The turn point is in: the last one
+                                    ;; starting at or before point, or the
+                                    ;; first when point sits above it in the
+                                    ;; welcome message.  A steer's exchange
+                                    ;; is part of the turn it joined.
+                                    (spans (agent-shell--turn-spans))
+                                    (span (and spans
+                                               (or (seq-find (lambda (span)
+                                                               (<= (map-elt span :position) (point)))
+                                                             (reverse spans))
+                                                   (car spans))))
+                                    (turn (and span (agent-shell--turn-text span)))
+                                    (result (cond
+                                             (turn
+                                              (cons (map-elt turn :prompt) (map-elt turn :response)))
+                                             ;; No prompt this shell can read (a bare
+                                             ;; buffer), so the exchange is the turn.
+                                             ((shell-maker--command-and-response-at-point :trimmed nil))
+                                             ;; Nothing is under point on the live prompt, and
+                                             ;; `shell-maker-next-command-and-response' going
+                                             ;; backwards from there skips the last response
+                                             ;; when it equals the last output, landing one
+                                             ;; interaction early.
+                                             (on-live-prompt
+                                              (car (last (shell-maker--extract-history
+                                                          (shell-maker-prompt-regexp shell-maker--config)
+                                                          :trimmed nil))))
+                                             (t
+                                              (shell-maker-next-command-and-response t :trimmed nil)))))
+                               (when result
+                                 `((:prompt . ,(car result))
+                                   (:response . ,(cdr result))))))))
+    interaction))
 
 (defun agent-shell--current-shell ()
   "Current shell for viewport or shell buffer."
@@ -10893,7 +11497,8 @@ than editable user input."
 
 The command executes asynchronously.  When finished, the output is
 inserted into the prompt of the buffer it ran from, shell or viewport.
-If the shell is busy with no live prompt, it is queued instead."
+If the shell is busy with no live prompt, it is sent the way a prompt
+is (see `agent-shell--prompt-send')."
   (declare (modes agent-shell-mode
                   agent-shell-viewport-view-mode
                   agent-shell-viewport-edit-mode))
@@ -10961,9 +11566,9 @@ If the shell is busy with no live prompt, it is queued instead."
                                                   (map-elt inserted :end))
                                 (agent-shell--render-markdown))))
                         (with-current-buffer shell-buffer
-                          (agent-shell-prompt-queue
-                           (agent-shell--prompt-queue-read
-                            :initial (concat code-block "\n\n"))))))
+                          (agent-shell--prompt-send
+                           :prompt (agent-shell--prompt-queue-read
+                                    :initial (concat code-block "\n\n"))))))
                     (when (buffer-live-p output-buffer)
                       (kill-buffer output-buffer)))))))
     (set-process-query-on-exit-flag proc nil)
@@ -11953,8 +12558,8 @@ When PICK-SHELL is non-nil, prompt for which shell buffer to use."
     (if (agent-shell--can-insert-into-prompt-p :shell-buffer shell-buffer)
         (agent-shell-insert :text text :shell-buffer shell-buffer)
       (with-current-buffer shell-buffer
-        (agent-shell-prompt-queue
-         (agent-shell--prompt-queue-read :initial (concat text "\n\n")))))))
+        (agent-shell--prompt-send
+         :prompt (agent-shell--prompt-queue-read :initial (concat text "\n\n")))))))
 
 (defun agent-shell-send-region-to ()
   "Like `agent-shell-send-region' but prompt for which shell to use."
@@ -11966,7 +12571,11 @@ When PICK-SHELL is non-nil, prompt for which shell buffer to use."
 
 With \\[universal-argument] prefix ARG, force start a new shell.
 
-With \\[universal-argument] \\[universal-argument] prefix ARG, prompt to pick an existing shell."
+With \\[universal-argument] \\[universal-argument] prefix ARG, prompt to pick an existing shell.
+
+On a busy shell this follows `agent-shell-busy-submit-default-function'
+rather than hard-queueing, so the region in front of you can redirect
+work already under way."
   (interactive "P")
   (cond
    ;; `agent-shell--dwim' already carries the context to the chosen shell
@@ -11982,8 +12591,89 @@ With \\[universal-argument] \\[universal-argument] prefix ARG, prompt to pick an
       (if (agent-shell--can-insert-into-prompt-p :shell-buffer shell-buffer)
           (agent-shell-insert :text text :shell-buffer shell-buffer)
         (with-current-buffer shell-buffer
-          (agent-shell-prompt-queue
-           (agent-shell--prompt-queue-read :initial (concat text "\n\n")))))))))
+          (agent-shell--prompt-send
+           :prompt (agent-shell--prompt-queue-read :initial (concat text "\n\n")))))))))
+
+(cl-defun agent-shell--prompt-dwim (&key disposition label pick-shell)
+  "Read a prompt with DWIM context and send it with DISPOSITION.
+
+DISPOSITION is `queue', `steer', or nil to follow
+`agent-shell-busy-submit-default-function' (see
+`agent-shell--prompt-send').  LABEL
+names the action when asking which shell to use.  PICK-SHELL, when
+non-nil, prompts for that shell rather than using the project's.
+
+Prefills the minibuffer with `agent-shell--context' when available, but
+does not send until the input is confirmed.
+
+When `agent-shell-prefer-viewport-interaction' is non-nil, opens the
+viewport compose buffer with the context prefilled instead.  DISPOSITION
+travels with that buffer, so its send key still does what the calling
+command's name said, however
+`agent-shell-busy-submit-default-function' is set."
+  (let ((shell-buffer
+         (if pick-shell
+             (get-buffer
+              (completing-read (format "%s prompt to shell: " label)
+                               (mapcar #'buffer-name (or (agent-shell-buffers)
+                                                         (user-error "No shells available")))
+                               nil t))
+           (agent-shell--shell-buffer :no-create t))))
+    (if agent-shell-prefer-viewport-interaction
+        (agent-shell--display-viewport-when-ready
+         :shell-buffer shell-buffer
+         :context (or (agent-shell--context :shell-buffer shell-buffer) "")
+         :edit t
+         :disposition disposition)
+      (let* ((context (when-let* ((text (agent-shell--context :shell-buffer shell-buffer)))
+                        (concat text "\n\n")))
+             (prompt (with-current-buffer shell-buffer
+                       (or (map-nested-elt (agent-shell--state) '(:agent-config :shell-prompt))
+                           (format "%s prompt: " label))))
+             (request (minibuffer-with-setup-hook
+                          (lambda ()
+                            (agent-shell-completion--setup-minibuffer shell-buffer))
+                        (read-string prompt context))))
+        (with-current-buffer shell-buffer
+          (agent-shell--prompt-send :prompt request :disposition disposition))))))
+
+(cl-defun agent-shell-prompt-send-dwim (&optional arg)
+  "Send a prompt with DWIM context to an existing shell.
+
+`agent-shell-busy-submit-default-function' decides whether a prompt sent
+while a turn is running joins that turn or waits for it.  Use
+`agent-shell-prompt-queue-dwim' or `agent-shell-prompt-steer-dwim' to
+pick one outright.
+
+When called with prefix ARG, prompt to choose an existing shell.  See
+`agent-shell--prompt-dwim' for how the prompt is read."
+  (interactive "P")
+  (agent-shell--prompt-dwim :label "Send" :pick-shell arg))
+
+(cl-defun agent-shell-prompt-queue-dwim (&optional arg)
+  "Queue a prompt with DWIM context for an existing shell.
+
+The prompt waits for a running turn to end, whatever
+`agent-shell-busy-submit-default-function' says.  With no turn running,
+submit it immediately.
+
+When called with prefix ARG, prompt to choose an existing shell.  See
+`agent-shell--prompt-dwim' for how the prompt is read."
+  (interactive "P")
+  (agent-shell--prompt-dwim :disposition 'queue :label "Queue" :pick-shell arg))
+
+(cl-defun agent-shell-prompt-steer-dwim (&optional arg)
+  "Steer a prompt with DWIM context into the turn already running.
+
+The prompt joins a running turn, whatever
+`agent-shell-busy-submit-default-function' says, so the region or error
+at hand can redirect work already under way.
+An agent that cannot take a steered prompt causes a `user-error'.
+
+When called with prefix ARG, prompt to choose an existing shell.  See
+`agent-shell--prompt-dwim' for how the prompt is read."
+  (interactive "P")
+  (agent-shell--prompt-dwim :disposition 'steer :label "Steer" :pick-shell arg))
 
 (cl-defun agent-shell--get-region-context (&key deactivate no-error agent-cwd)
   "Get region as insertable text, ready for sending to agent.
@@ -12442,7 +13132,10 @@ Prefers config option data when available."
     (agent-shell--config-option-value-name option current)))
 
 (defun agent-shell--busy-indicator-frame ()
-  "Return busy frame string or nil if not busy."
+  "Return busy frame string or nil if not busy.
+An out-of-turn burst (streaming after `end_turn', tracked by a live
+`:out-of-turn-timer') is prefixed with `↩' so it reads as after-turn activity
+rather than a fresh turn."
   (when-let* ((agent-shell-show-busy-indicator)
               ((eq 'busy (map-nested-elt (agent-shell--state) '(:heartbeat :status))))
               (frames (pcase (if (functionp agent-shell-busy-indicator-frames)
@@ -12457,7 +13150,10 @@ Prefers config option data when available."
                         ((and (or (pred listp) (pred vectorp)) frames) frames)
                         (_ '("▁" "▂" "▃" "▄" "▅" "▆" "▇" "█" "▇" "▆" "▅" "▄" "▃" "▂"))))
               (value (map-nested-elt (agent-shell--state) '(:heartbeat :value))))
-    (concat " " (seq-elt frames (mod value (length frames))))))
+    (concat " "
+            (when (map-elt (agent-shell--state) :out-of-turn-timer)
+              (propertize "↩ " 'font-lock-face 'font-lock-doc-markup-face))
+            (seq-elt frames (mod value (length frames))))))
 
 (defun agent-shell--make-heartbeat-handler (shell-buffer)
   "Return a heartbeat handler drawing SHELL-BUFFER's busy indicators.
@@ -12514,7 +13210,8 @@ are skipped; the next one catches up."
                            (equal frames viewport-frames))
                 (setq viewport-frames frames)
                 (with-current-buffer viewport-buffer
-                  (agent-shell-viewport--update-header)))
+                  (agent-shell-viewport--update-header
+                   :cache-enabled (eq status 'busy))))
             (setq viewport-frames nil)))))))
 
 (defun agent-shell--mode-line-model-menu ()
@@ -13500,8 +14197,8 @@ with the block quote, when there is no prompt to insert into."
                    (string-trim
                     (map-elt (agent-shell--get-region :deactivate t) :content)))))
       (if (not (agent-shell--can-insert-into-prompt-p))
-          (agent-shell-prompt-queue
-           (agent-shell--prompt-queue-read :initial (concat "\n\n" quoted "\n\n")))
+          (agent-shell--prompt-send
+           :prompt (agent-shell--prompt-queue-read :initial (concat "\n\n" quoted "\n\n")))
         (push-mark nil t)
         (agent-shell-insert :text (concat quoted "\n\n")
                             :shell-buffer (current-buffer)
