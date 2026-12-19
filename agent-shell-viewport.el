@@ -36,6 +36,7 @@
 (require 'agent-shell-block-motion)
 (require 'agent-shell-dnd)
 (require 'agent-shell-list-edit)
+(require 'agent-shell-markdown-reveal)
 (require 'agent-shell-markdown)
 (require 'agent-shell-faces)
 (require 'shell-maker)
@@ -101,6 +102,7 @@
 (declare-function agent-shell-ui-backward-block "agent-shell")
 (declare-function agent-shell-ui-forward-block "agent-shell")
 (declare-function agent-shell-ui-mode "agent-shell")
+(declare-function agent-shell--render-markdown "agent-shell")
 (declare-function agent-shell--render-markdown-body "agent-shell")
 (declare-function agent-shell-completion--setup "agent-shell-completion")
 (declare-function agent-shell-yank-dwim "agent-shell")
@@ -829,7 +831,6 @@ resolving to its shell on the next invocation."
           :submit t
           :no-focus t)
          ;; TODO: Point should go to beginning of response after submission.
-         ;; TODO: Render prompt markdown?
          ))))))
 
 (defun agent-shell-viewport-interrupt ()
@@ -871,23 +872,20 @@ Optionally set its PROMPT and RESPONSE."
     ;; it after inserting it through here.
     (setq agent-shell-viewport--at-suggestion nil)
     (when prompt
-      (insert
-       (if (derived-mode-p 'agent-shell-viewport-view-mode)
-           ;; No need to append trailing "\n\n" to split
-           ;; prompt from response as the raw prompt already
-           ;; carries its own trailing newline.
-           ;; Give the echoed prompt the same base `line-prefix' /
-           ;; `wrap-prefix' indent the response body carries (see
-           ;; `agent-shell-ui--indent-text'), so the prompt lines up with
-           ;; the response instead of sitting flush at column 0.
-           (propertize prompt
-                       'rear-nonsticky t
-                       'agent-shell-viewport-prompt t
-                       'line-prefix "  "
-                       'wrap-prefix "  "
-                       'face 'agent-shell-viewport-prompt
-                       'font-lock-face 'agent-shell-viewport-prompt)
-         prompt)))
+      (if (not (derived-mode-p 'agent-shell-viewport-view-mode))
+          (insert prompt)
+        ;; Render the echo before inserting the already-rendered response.
+        ;; Keep the source on the entire result, including new list glyphs
+        ;; and block padding, so the response boundary stays contiguous.
+        (insert (propertize prompt
+                            'line-prefix "  " 'wrap-prefix "  "
+                            'face 'agent-shell-viewport-prompt
+                            'font-lock-face 'agent-shell-viewport-prompt))
+        (agent-shell--render-markdown :complete t)
+        (goto-char (point-max))
+        (add-text-properties (point-min) (point-max)
+                             (list 'agent-shell-viewport-prompt prompt
+                                   'rear-nonsticky t))))
     (when response
       (insert response)
       ;; RESPONSE is the shell's rendered text, with tables and images
@@ -907,9 +905,7 @@ Optionally set its PROMPT and RESPONSE."
     (agent-shell-viewport--sync-layout-spacer)
     ;; An empty compose buffer shows the suggested prompt in gray.
     ;; `erase-buffer' on an already empty buffer runs no change hook.
-    (agent-shell--prompt-suggestion-refresh)
-    ;; TODO: Render prompt markdown?
-    ))
+    (agent-shell--prompt-suggestion-refresh)))
 
 (cl-defun agent-shell-viewport--prefill-edit (&key shell-buffer index text)
   "Prepare SHELL-BUFFER's viewport edit buffer to edit pending request INDEX.
@@ -972,18 +968,9 @@ viewport buffer."
     (user-error "Not in a shell viewport buffer")))
 
 (defun agent-shell-viewport--prompt ()
-  "Return the buffer prompt."
-  (save-excursion
-    (goto-char (point-min))
-    (when-let* ((start (if (get-text-property (point-min) 'agent-shell-viewport-prompt)
-                           (point-min)
-                         (next-single-property-change (point-min) 'agent-shell-viewport-prompt)))
-                (found (get-text-property start 'agent-shell-viewport-prompt)))
-      (buffer-substring-no-properties
-       start
-       (or (next-single-property-change
-            start 'agent-shell-viewport-prompt)
-           (point-max))))))
+  "Return the original prompt without its display properties."
+  (when-let* ((start (agent-shell-viewport--prompt-start)))
+    (substring-no-properties (get-text-property start 'agent-shell-viewport-prompt))))
 
 (defun agent-shell-viewport--response ()
   "Return the buffer response."
@@ -2575,6 +2562,18 @@ Returns only suffixes whose function has a binding in KEYMAP."
 ;; and stacks a new one, adding an extra visible blank line per reply.
 (put 'agent-shell-viewport--layout-spacer-overlay 'permanent-local t)
 
+(defun agent-shell-viewport--position-layout-spacer ()
+  "Anchor the compose newline at the first visible character.
+Emacs skips overlay strings at the start of invisible markup."
+  (when-let* ((spacer agent-shell-viewport--layout-spacer-overlay))
+    (save-restriction
+      (widen)
+      (let ((pos (point-min)))
+        (while (and (< pos (point-max)) (invisible-p pos))
+          (setq pos (next-single-char-property-change pos 'invisible)))
+        (unless (eq pos (overlay-start spacer))
+          (move-overlay spacer pos pos))))))
+
 (defun agent-shell-viewport--sync-layout-spacer ()
   "Keep the text-header compose spacer in sync with the current mode.
 
@@ -2594,7 +2593,8 @@ edits, completes, and submits."
     (overlay-put agent-shell-viewport--layout-spacer-overlay
                  'priority most-positive-fixnum)
     (overlay-put agent-shell-viewport--layout-spacer-overlay
-                 'after-string "\n")))
+                 'after-string "\n")
+    (agent-shell-viewport--position-layout-spacer)))
 
 (defun agent-shell-viewport--compose-disposition-label (disposition)
   "Return the label for what a send will do while a turn is running.
@@ -2865,6 +2865,10 @@ For example, offer to kill associated shell session."
   (agent-shell-viewport--update-header)
   (let ((inhibit-read-only t))
     (erase-buffer))
+  (add-hook 'agent-shell-markdown-reveal--after-update-hook
+            #'agent-shell-viewport--position-layout-spacer nil t)
+  (when agent-shell-viewport-compose-markdown-reveal
+    (agent-shell-markdown-reveal-mode +1))
   (add-hook 'after-change-functions #'agent-shell--prompt-suggestion-after-change nil t)
   (add-hook 'completion-in-region-mode-hook #'agent-shell--prompt-suggestion-refresh nil t)
   ;; The gray text belongs to the compose page; view mode shows none.
