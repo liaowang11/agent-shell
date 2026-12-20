@@ -3075,6 +3075,16 @@ host indent.  The blank lines frame the prose off from the list.")
       (should (equal (substring-no-properties (buffer-string))
                      "Intro\n\n• One\n• Two\n\nOutro")))))
 
+(ert-deftest agent-shell-markdown-list-hangs-off-plain-colon-lead-in ()
+  ;; A plain sentence ending in a colon introduces the list below it, so
+  ;; the list should not receive a framing gap on its top edge.
+  (let ((agent-shell-markdown-list-bullets '("•")))
+    (with-temp-buffer
+      (insert "Intro\nuse agents to:\n- one\n- two\n")
+      (agent-shell-markdown-replace-markup)
+      (should (equal (substring-no-properties (buffer-string))
+                     "Intro\nuse agents to:\n• one\n• two\n")))))
+
 (ert-deftest agent-shell-markdown-list-below-gap-held-back-while-streaming ()
   ;; Regression: a new item streaming in after a rendered list must fold
   ;; into it, not be split off by a framing blank line.

@@ -2666,6 +2666,25 @@ That is, its marker is rendered bold markup, as in a step written
                                               'agent-shell-markdown-source)
                            ""))))
 
+(defun agent-shell-markdown--plain-colon-list-lead-in-p ()
+  "Return non-nil when a plain colon-terminated line introduces a list.
+
+The list belongs to a lead-in such as `use agents to:', so its top
+framing gap would be distracting.  Styled lines such as `**Steps:**'
+keep the existing block spacing because their rendered text carries a
+source property from the markup pass."
+  (let ((start (line-beginning-position))
+        (end (line-end-position)))
+    (and (> end start)
+         (eq (char-before end) ?:)
+         (not (text-property-not-all start end
+                                     'agent-shell-markdown-source nil)))))
+
+(defun agent-shell-markdown--list-hangs-off-line-p ()
+  "Return non-nil when the list at point attaches to its preceding line."
+  (or (agent-shell-markdown--bold-list-lookalike-p)
+      (agent-shell-markdown--plain-colon-list-lead-in-p)))
+
 (defun agent-shell-markdown--list-bullet (depth)
   "Return the bullet glyph for nesting DEPTH, cycling the glyph set."
   (seq-elt agent-shell-markdown-list-bullets
@@ -3297,7 +3316,7 @@ gains a blank line above and below it:
      'agent-shell-markdown-list-rendered
      #'agent-shell-markdown--list-item-pending-p
      start
-     #'agent-shell-markdown--bold-list-lookalike-p)
+     #'agent-shell-markdown--list-hangs-off-line-p)
     ;; After lists, so a step below a list finds the list's bottom gap
     ;; already in place.
     (agent-shell-markdown--pad-bold-list-lookalikes start)
