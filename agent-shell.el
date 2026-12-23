@@ -1201,7 +1201,7 @@ Keyword arguments:
 - CLIENT-CAPABILITIES: Optional alist added to the `initialize' request's
   `clientCapabilities', for capabilities only some agents answer in a
   form this client renders.  For example, \\='((subagents . ())) asks
-  for the subagents RFD, which codex-acp answers with AIR's older draft.
+  for the subagents RFD, whose nested sessions have to be rendered.
 - MCP-SERVERS: Optional list of MCP servers for this agent, taking
   precedence over the global `agent-shell-mcp-servers'.  Same shape as
   that variable.
@@ -1709,6 +1709,26 @@ An agent config's `:system-prompt' takes precedence over this value."
                  string)
   :group 'agent-shell)
 
+(defcustom agent-shell-additional-directories nil
+  "Directories the agent may work in besides `agent-shell-cwd'.
+
+Either a list of directories, or a function called without arguments in
+the shell buffer that returns one.  Relative directories are resolved
+against `agent-shell-cwd'.  Sent whenever a session is created, loaded,
+resumed or forked, to agents advertising the `additionalDirectories'
+session capability, so \\[agent-shell-reload] applies a change to a
+running session.
+
+For example, to give one project access to a sibling checkout:
+
+  (setq agent-shell-additional-directories
+        (lambda ()
+          (when (string-suffix-p \"/frontend/\"
+                                 (file-name-as-directory (agent-shell-cwd)))
+            \\='(\"../backend\"))))"
+  :type '(choice (repeat directory) function)
+  :group 'agent-shell)
+
 (defcustom agent-shell-mcp-servers nil
   "List of MCP servers to initialize when creating a new session.
 
@@ -1846,6 +1866,9 @@ through to `acp-make-client')."
         (cons :supports-session-index nil)
         (cons :supports-session-batch-get nil)
         (cons :supports-steering nil)
+        (cons :supports-additional-directories nil)
+        (cons :supports-file-change-report nil)
+        (cons :file-change-request-id nil)
         (cons :supports-auto-review nil)
         (cons :resume-session-id nil)
         (cons :failure nil)
@@ -5923,6 +5946,10 @@ around this call to reflect whether the update arrived out of turn."
              ;; that only carry a title have no `goal' key.
              (when (and (listp air) (assq 'goal air))
                (agent-shell--set-goal state (map-elt air 'goal)))
+             ;; AIR agentFileChangeReport: sent just before the turn's
+             ;; response.
+             (when-let* ((report (and (listp air) (map-elt air 'agentFileChangeReport))))
+               (agent-shell--note-file-changes state report))
              ;; AIR sessionFailure: a retry warning, or an error that
              ;; outlives its turn (a lost connection, a replayed limit).
              (when-let* ((failure (and (listp air) (map-elt air 'sessionFailure))))
@@ -6015,6 +6042,28 @@ around this call to reflect whether the update arrived out of turn."
             :append t
             :above-last-prompt (not (shell-maker-busy)))
            (agent-shell--activity-group-note-entry-type state nil))))
+        ((equal (map-elt acp-notification 'method) "elicitation/complete")
+         (agent-shell-elicitation--complete
+          :state state
+          :elicitation-id (map-nested-elt acp-notification '(params elicitationId))))
+        ((equal (map-elt acp-notification 'method) "$/cancel_request")
+         ;; The agent gave up waiting, for example on a sign-in that took
+         ;; too long, or on a permission for work that stopped.
+         (let ((request-id (map-nested-elt acp-notification '(params requestId))))
+           (agent-shell-elicitation--withdraw :state state :id request-id)
+           (when-let* ((request-id)
+                       (tool-call-id
+                        (car (seq-find (lambda (entry)
+                                         (equal (map-elt (cdr entry) :permission-request-id)
+                                                request-id))
+                                       (map-elt state :tool-calls)))))
+             (agent-shell--send-permission-response
+              :client (map-elt state :client)
+              :request-id request-id
+              :cancelled t
+              :state state
+              :tool-call-id tool-call-id
+              :keep-point t))))
         ((equal (map-elt acp-notification 'method) "auth/status_update")
          (map-put! state :auth-status
                    (agent-shell--make-auth-status (map-elt acp-notification 'params)))
@@ -6669,23 +6718,27 @@ before/after/path; see https://github.com/xenodium/agent-shell/issues/569).
 
 Returns a list of alists with oldText/newText/path keys, normalizing
 rawInput variants to that shape.  Items parsed from a unified diff also
-carry a line key with their hunk's starting line."
+carry a line key with their hunk's starting line, and new-line with its
+line in the new file.  An item carrying an AIR Git patch is replaced by
+the patch's hunks (see `agent-shell--diff-patch-items')."
   (let ((content (map-elt acp-tool-call 'content))
         (raw-input (map-elt acp-tool-call 'rawInput)))
     (cond
      ;; Single diff object
      ((and content (equal (map-elt content 'type) "diff"))
-      (list content))
+      (agent-shell--diff-patch-items content))
      ;; Vector/array content - collect all diff items
      ((vectorp content)
-      (seq-filter (lambda (item)
-                    (equal (map-elt item 'type) "diff"))
-                  content))
+      (seq-mapcat #'agent-shell--diff-patch-items
+                  (seq-filter (lambda (item)
+                                (equal (map-elt item 'type) "diff"))
+                              content)))
      ;; List content - collect all diff items
      ((and content (listp content))
-      (seq-filter (lambda (item)
-                    (equal (map-elt item 'type) "diff"))
-                  content))
+      (seq-mapcat #'agent-shell--diff-patch-items
+                  (seq-filter (lambda (item)
+                                (equal (map-elt item 'type) "diff"))
+                              content)))
      ;; Attempt to get from rawInput.
      ((and raw-input (map-elt raw-input 'new_str))
       (list `((oldText . ,(or (map-elt raw-input 'old_str) ""))
@@ -6700,7 +6753,8 @@ carry a line key with their hunk's starting line."
                   (newText . ,(map-elt hunk :new))
                   (path . ,(or (map-elt raw-input 'fileName)
                                (map-elt raw-input 'path)))
-                  (line . ,(map-elt hunk :line))))
+                  (line . ,(map-elt hunk :line))
+                  (new-line . ,(map-elt hunk :new-line))))
               (agent-shell--parse-unified-diff
                (map-elt raw-input 'diff))))
      ;; Attempt diff from rawInput (eg. goose).
@@ -6708,6 +6762,27 @@ carry a line key with their hunk's starting line."
       (list `((oldText . ,(or (map-elt raw-input 'before) ""))
               (newText . ,(map-elt raw-input 'after))
               (path . ,(map-elt raw-input 'path))))))))
+
+(defun agent-shell--diff-patch-items (item)
+  "Return ITEM, an ACP diff content block, as a list of diff items.
+
+claude-agent-acp sends a Git patch at `_meta.jetbrains.air.diffPatch' to
+a client naming \"diffPatch\".  Its oldText and newText are then
+placeholders, so the patch's hunks are returned instead, one item each.
+A patch this cannot read yields nil, since showing the placeholders
+would read as an emptied file.  Any other ITEM is returned on its own."
+  (if-let* ((patch (map-nested-elt item '(_meta jetbrains air diffPatch))))
+      (when (and (equal (map-elt patch 'version) 1)
+                 (equal (map-elt patch 'format) "git_patch")
+                 (stringp (map-elt patch 'text)))
+        (mapcar (lambda (hunk)
+                  `((oldText . ,(map-elt hunk :old))
+                    (newText . ,(map-elt hunk :new))
+                    (path . ,(map-elt item 'path))
+                    (line . ,(map-elt hunk :line))
+                    (new-line . ,(map-elt hunk :new-line))))
+                (agent-shell--parse-unified-diff (map-elt patch 'text))))
+    (list item)))
 
 (cl-defun agent-shell--make-diff-info (&key acp-diff-item locations)
   "Convert a single ACP-DIFF-ITEM to a diff info alist.
@@ -6725,9 +6800,12 @@ Returns an alist of the form:
   ((:old . old-text)
    (:new . new-text)
    (:file . file-path)
-   (:line . hint-line))
+   (:line . hint-line)
+   (:new-line . new-line))
 
-The :line entry is omitted when no line is available.
+The :line entry is omitted when no line is available.  :new-line is
+present only for a hunk of a unified diff, whose :line is then exact
+rather than a hint: both are the lines :old and :new start at.
 Returns nil when the item has no newText or path."
   (when-let* ((new-text (map-elt acp-diff-item 'newText))
               (file-path (map-elt acp-diff-item 'path)))
@@ -6742,7 +6820,9 @@ Returns nil when the item has no newText or path."
                                                 (equal (map-elt location 'path) file-path))
                                               locations)
                                     'line))))
-       (list (cons :line line))))))
+       (list (cons :line line)))
+     (when-let* ((new-line (map-elt acp-diff-item 'new-line)))
+       (list (cons :new-line new-line))))))
 
 ;; Based on https://github.com/editor-code-assistant/eca-emacs/blob/298849d1aae3241bf8828b6558c6deb45d75a3c8/eca-diff.el#L22
 (defun agent-shell--parse-unified-diff (diff-string)
@@ -6760,17 +6840,20 @@ rendered as adjacent.  For example:
 
 returns:
 
-  (((:old . \"a\\nb\\n\") (:new . \"a\\n\") (:line . 29))
-   ((:old . \"c\\n\") (:new . \"c\\nd\\n\") (:line . 179)))
+  (((:old . \"a\\nb\\n\") (:new . \"a\\n\") (:line . 29) (:new-line . 29))
+   ((:old . \"c\\n\") (:new . \"c\\nd\\n\") (:line . 179) (:new-line . 178)))
 
-where :line is the hunk's starting line in the old file."
+where :line is the hunk's starting line in the old file and :new-line
+the one in the new file."
   (let (hunks)
     (dolist (diff-line (split-string diff-string "\n"))
       (cond
-       ((string-match "^@@ -\\([0-9]+\\)" diff-line)
-        (push (list (cons :old "")
-                    (cons :new "")
-                    (cons :line (string-to-number (match-string 1 diff-line))))
+       ((string-match "^@@ -\\([0-9]+\\)\\(?:,[0-9]+\\)?\\(?: \\+\\([0-9]+\\)\\)?" diff-line)
+        (push (append (list (cons :old "")
+                            (cons :new "")
+                            (cons :line (string-to-number (match-string 1 diff-line))))
+                      (when-let* ((new-line (match-string 2 diff-line)))
+                        (list (cons :new-line (string-to-number new-line)))))
               hunks))
        ((and hunks (string-match "^\\([ +-]\\)\\(.*\\)" diff-line))
         (let ((prefix (match-string 1 diff-line))
@@ -6782,6 +6865,23 @@ where :line is the hunk's starting line in the old file."
             (setf (map-elt (car hunks) :new)
                   (concat (map-elt (car hunks) :new) text)))))))
     (nreverse hunks)))
+
+(defun agent-shell--shift-hunk-headers (old-line new-line)
+  "Renumber the current buffer's hunk headers to a file's own lines.
+
+The buffer diffs two fragments, which start at OLD-LINE and NEW-LINE of
+the old and new file.  For example, with 120 and 118:
+
+  @@ -1,4 +1,5 @@  =>  @@ -120,4 +118,5 @@"
+  (goto-char (point-min))
+  (while (re-search-forward "^@@ -\\([0-9]+\\)\\(?:,[0-9]+\\)? \\+\\([0-9]+\\)" nil t)
+    ;; The later group first, so replacing it leaves the other in place.
+    (dolist (group (list (cons 2 new-line) (cons 1 old-line)))
+      (replace-match (number-to-string
+                      (+ (string-to-number (match-string (car group)))
+                         (max 0 (1- (cdr group)))))
+                     t t nil (car group)))
+    (end-of-line)))
 
 (defun agent-shell--format-diff-as-text (diff)
   "Format DIFF info as text suitable for display in tool call body.
@@ -6803,6 +6903,9 @@ DIFF should be a single entry as returned by `agent-shell--make-diff-infos':
               (delete-region (point) (progn (forward-line 1) (point))))
             (when (looking-at "^\\+\\+\\+")
               (delete-region (point) (progn (forward-line 1) (point))))
+            (when (map-elt diff :new-line)
+              (agent-shell--shift-hunk-headers
+               (map-elt diff :line) (map-elt diff :new-line)))
             ;; Apply diff syntax highlighting
             (goto-char (point-min))
             (while (not (eobp))
@@ -6852,18 +6955,27 @@ For example, LABEL \"changes\" returns:
 
 DIFFS is a list of diff infos as returned by
 `agent-shell--make-diff-infos'.  Each diff is rendered beneath a boxed
-header naming its file (or \"changes\" when the file is unknown)."
-  (when-let* ((sections
-               (seq-keep
-                (lambda (diff)
-                  (when-let* ((text (agent-shell--format-diff-as-text diff)))
-                    (concat (agent-shell--diff-box
-                             (if-let* ((file (map-elt diff :file)))
-                                 (agent-shell--shorten-paths file)
-                               "changes"))
-                            "\n\n" text)))
-                diffs)))
-    (string-join sections "\n\n")))
+header naming its file (or \"changes\" when the file is unknown).
+Consecutive hunks of one file share a header."
+  (let ((previous nil))
+    (when-let* ((sections
+                 (seq-keep
+                  (lambda (diff)
+                    (when-let* ((text (agent-shell--format-diff-as-text diff)))
+                      (let ((same-file (and (map-elt diff :new-line)
+                                            (map-elt previous :new-line)
+                                            (equal (map-elt diff :file)
+                                                   (map-elt previous :file)))))
+                        (setq previous diff)
+                        (if same-file
+                            text
+                          (concat (agent-shell--diff-box
+                                   (if-let* ((file (map-elt diff :file)))
+                                       (agent-shell--shorten-paths file)
+                                     "changes"))
+                                  "\n\n" text)))))
+                  diffs)))
+      (string-join sections "\n\n"))))
 
 (defun agent-shell--diff-line-stats (diff)
   "Return added/removed line counts for DIFF, or nil.
@@ -6968,7 +7080,13 @@ DIFFS is a list of diff infos as returned by
                          (or (map-elt acp-error 'code) "?"))
        :body (agent-shell--make-error-dialog-text
               :code (map-elt acp-error 'code)
-              :message (map-elt acp-error 'message)
+              :message (if (agent-shell--session-held-p acp-error)
+                           ;; The agent let go of the session, so another
+                           ;; prompt needs a reload first.
+                           (concat (map-elt acp-error 'message)
+                                   "\n\n  To continue here, close it there, then"
+                                   " M-x agent-shell-reload and send the prompt again.")
+                         (map-elt acp-error 'message))
               :raw-message raw-message)
        :create-new t
        :above-last-prompt (not (agent-shell--active-requests-p (agent-shell--state)))))
@@ -7010,6 +7128,37 @@ answering \"Unsupported protocol version\", the shell's failure reads:
              (format "%s: %s" failure reason)
            failure))))))
 
+(defun agent-shell--compaction-facts (compaction)
+  "Return COMPACTION's trigger, token counts and duration as text, or nil.
+
+COMPACTION is claude-agent-acp's `_meta.jetbrains.air.contextCompaction'.
+Any of its fields may be missing.
+
+For example:
+
+  (agent-shell--compaction-facts
+   \\='((trigger . \"automatic\") (preTokens . 180000)
+     (postTokens . 42000) (durationMs . 5300)))
+  => \"automatic, 180k → 42k tokens, 5s\""
+  (let ((before (map-elt compaction 'preTokens))
+        (after (map-elt compaction 'postTokens))
+        (duration (map-elt compaction 'durationMs)))
+    (when-let* ((facts (delq nil
+                             (list (map-elt compaction 'trigger)
+                                   (cond ((and before after)
+                                          (format "%s → %s tokens"
+                                                  (agent-shell--format-number-compact before)
+                                                  (agent-shell--format-number-compact after)))
+                                         (before
+                                          (format "from %s tokens"
+                                                  (agent-shell--format-number-compact before)))
+                                         (after
+                                          (format "to %s tokens"
+                                                  (agent-shell--format-number-compact after))))
+                                   (when duration
+                                     (format "%ds" (max 1 (round duration 1000.0))))))))
+      (string-join facts ", "))))
+
 (defun agent-shell--compaction-as-tool-call (state update)
   "Return the tool-call notification that renders compaction UPDATE in STATE.
 
@@ -7021,7 +7170,8 @@ the difference is that the summary arrives as the tool call's content
 rather than as a user prompt.  Summary chunks accumulate in STATE's
 `:compaction-summaries'; a terminal update with its own summary
 replaces them.  A cancelled compaction reads as interrupted, the
-closest tool-call status."
+closest tool-call status.  The title carries what the agent tells about
+it (see `agent-shell--compaction-facts')."
   (let* ((compaction-id (map-elt update 'compactionId))
          (kind (map-elt update 'sessionUpdate))
          (summaries (map-elt state :compaction-summaries))
@@ -7052,7 +7202,12 @@ closest tool-call status."
                                     "tool_call_update"
                                   "tool_call"))
               (toolCallId . ,compaction-id)
-              (title . "Compact conversation")
+              (title . ,(string-join
+                         (delq nil (list "Compact conversation"
+                                         (agent-shell--compaction-facts
+                                          (map-nested-elt
+                                           update '(_meta jetbrains air contextCompaction)))))
+                         ": "))
               (kind . "think")
               (status . ,status)
               ,@(when (and text (not (string-empty-p text)))
@@ -11730,6 +11885,14 @@ Session events:
     :data contains :kind (\"commit\", \"push\", \"merge\", \"rebase\"
     or a newer kind), :branch (may be nil) and :cwd (the directory the
     command ran in).  Only agents that report it: Claude Code.
+  `files-changed'         - The agent's file tools changed files this turn
+    :data contains :paths (absolute, resolved with
+    `agent-shell-path-resolver-function'), :complete and :truncated.
+    Emitted once, just before `turn-complete'.  :complete is nil when
+    other files may have changed too: Claude Code never counts its
+    shell commands' changes, nor most of its subagents'.  Not emitted
+    when no file changed or the agent could not tell.  Only agents
+    that report it: Claude Code.
   `rate-limit-rejected'   - A subscription usage limit was reached
     :data contains :type (for example \"five_hour\", nil when not
     reported), :status, :utilization (0 to 1) and :resets-at (epoch
@@ -11990,10 +12153,15 @@ don't implement the extension ignore the unrecognized `_meta' key."
 The agent gates each feature on the client naming it here: background
 tasks on \"asyncTasks\", the ordered, bounded `session/list' on
 \"sessionIndex\", and retry warnings and typed turn failures on
-\"sessionFailure\" (see `agent-shell--render-session-failure').  A
-feature rendered but not named is dead code, since the agent never
-sends its notifications; a feature named but not rendered leaves its
-notifications unhandled.  Keep this list and what
+\"sessionFailure\" (see `agent-shell--render-session-failure'), edits as
+Git patches with real line numbers on \"diffPatch\" (see
+`agent-shell--diff-patch-items'), named model and effort
+recommendations on \"recommendedValue\", the files a turn changed on
+\"agentFileChangeReport\" (see `agent-shell--with-file-change-request')
+and refusing a session another process writes on \"sessionWriterGuard\"
+(see `agent-shell--session-held-p').  A feature rendered but not named
+is dead code, since the agent never sends its notifications; a feature
+named but not rendered leaves its notifications unhandled.  Keep this list and what
 `agent-shell--dispatch-notification' handles in step.
 
 Leave out \"nativeSubagentSessions\": naming it makes claude-agent-acp
@@ -12007,7 +12175,8 @@ accepts the list options of `agent-shell--make-session-list-request'.
 `_session/rewind' and the `rewind' capability of the session cursors
 `agent-shell-edit-prompt-at-point' acts at."
   (agent-shell--air-capabilities-meta
-   "asyncTasks" "sessionIndex" "sessionFailure" "sessionRewind"))
+   "asyncTasks" "sessionIndex" "sessionFailure" "sessionRewind"
+   "diffPatch" "recommendedValue" "agentFileChangeReport" "sessionWriterGuard"))
 
 (defun agent-shell--air-extension-supported-p (acp-response)
   "Return non-nil when ACP-RESPONSE's agent implements the AIR extension.
@@ -12170,6 +12339,7 @@ Must provide ON-INITIATED (lambda ())."
              :write-text-file-capability agent-shell-text-file-capabilities
              :elicitation-form-capability t
              :session-cursors-capability t
+             :elicitation-url-capability t
              ;; Vendor extensions are advertised per agent rather than from
              ;; here: the `jetbrains.air' namespace is one vendor's, and a
              ;; shared handshake would send every vendor's keys to every
@@ -12181,9 +12351,10 @@ Must provide ON-INITIATED (lambda ())."
              ;; capability (agent-client-protocol#1992), also per agent:
              ;; claude-agent-acp answers it with `subagent_update' and
              ;; `session_message' unless the AIR `_meta' names
-             ;; "nativeSubagentSessions", while codex-acp answers it with
-             ;; AIR's older `subagent_spawned' draft, which this client
-             ;; does not render.  Unknown capabilities and `_meta' keys are
+             ;; "nativeSubagentSessions", and so does codex-acp from 2.4.0
+             ;; on, unless the AIR `_meta' is there at all: that gets its
+             ;; older `subagent_spawned' draft, which this client does not
+             ;; render.  Unknown capabilities and `_meta' keys are
              ;; ignored per the ACP spec.
              :client-capabilities (append (map-nested-elt
                                            agent-shell--state
@@ -12208,6 +12379,18 @@ Must provide ON-INITIATED (lambda ())."
                              (agent-shell--session-capability-advertised-p acp-response 'systemPrompt))
                    (when-let* ((warning (agent-shell--ignored-system-prompt-warning)))
                      (message "%s" warning))
+                   ;; TODO: Use `map-put!' after 2027-06-23 (state made
+                   ;; before these keys existed lacks them).
+                   (setf (map-elt agent-shell--state :supports-additional-directories)
+                         (agent-shell--session-capability-advertised-p
+                          acp-response 'additionalDirectories))
+                   (setf (map-elt agent-shell--state :supports-file-change-report)
+                         (agent-shell--air-capability-advertised-p
+                          acp-response "agentFileChangeReport"))
+                   (when (and agent-shell-additional-directories
+                              (not (map-elt agent-shell--state :supports-additional-directories)))
+                     (message "%s does not support additional directories, ignoring `agent-shell-additional-directories'"
+                              (map-nested-elt agent-shell--state '(:agent-config :mode-line-name))))
                    ;; Save prompt capabilities from agent, converting to internal symbols
                    (when-let* ((prompt-capabilities
                                 (map-nested-elt acp-response '(agentCapabilities promptCapabilities))))
@@ -13197,11 +13380,12 @@ overwrites an existing fragment with equivalent content."
   (agent-shell--send-request
    :state (agent-shell--state)
    :client (map-elt (agent-shell--state) :client)
-   :request (acp-make-session-new-request
-             :cwd (agent-shell--resolve-path (agent-shell-cwd))
-             :mcp-servers (agent-shell--mcp-servers)
-             :meta (map-nested-elt (agent-shell--state) '(:agent-config :session-meta))
-             :system-prompt (agent-shell--system-prompt))
+   :request (agent-shell--with-additional-directories
+             (acp-make-session-new-request
+              :cwd (agent-shell--resolve-path (agent-shell-cwd))
+              :mcp-servers (agent-shell--mcp-servers)
+              :meta (map-nested-elt (agent-shell--state) '(:agent-config :session-meta))
+              :system-prompt (agent-shell--system-prompt)))
    :buffer (current-buffer)
    :on-success (lambda (acp-response)
                  (map-put! agent-shell--state
@@ -13628,6 +13812,108 @@ For example, ends a shell resuming session abc with a box reading:
       (delete-region (car comint-last-prompt) (point-max))))
   (setq buffer-read-only t))
 
+(defun agent-shell--additional-directories ()
+  "Return `agent-shell-additional-directories' as a vector of paths, or nil.
+
+Paths are absolute and as the agent's host names them.  Returns nil
+when the agent does not advertise the `additionalDirectories' session
+capability.
+
+For example, in /src/frontend/ with (\"../backend\"), returns
+[\"/src/backend\"]."
+  (when-let* (((map-elt agent-shell--state :supports-additional-directories))
+              (directories (if (functionp agent-shell-additional-directories)
+                               (funcall agent-shell-additional-directories)
+                             agent-shell-additional-directories))
+              (cwd (agent-shell-cwd)))
+    (vconcat (mapcar (lambda (directory)
+                       (directory-file-name
+                        (agent-shell--resolve-path (expand-file-name directory cwd))))
+                     directories))))
+
+(defun agent-shell--with-additional-directories (request)
+  "Return session REQUEST with `agent-shell--additional-directories' added.
+
+  ((:method . \"session/new\") (:params (cwd . \"/a\")))
+
+becomes, with \"/b\" configured:
+
+  ((:method . \"session/new\")
+   (:params (cwd . \"/a\") (additionalDirectories . [\"/b\"])))"
+  (if-let* ((directories (agent-shell--additional-directories)))
+      (list (assq :method request)
+            (cons :params (append (map-elt request :params)
+                                  (list (cons 'additionalDirectories directories)))))
+    request))
+
+(cl-defun agent-shell--make-session-restore-request (&key session-id use-load)
+  "Return the request restoring SESSION-ID in the current shell.
+It is `session/load' when USE-LOAD is non-nil, else `session/resume'."
+  (agent-shell--with-additional-directories
+   (funcall (if use-load
+                #'acp-make-session-load-request
+              #'acp-make-session-resume-request)
+            :session-id session-id
+            :cwd (agent-shell--resolve-path (agent-shell-cwd))
+            :mcp-servers (agent-shell--mcp-servers)
+            :meta (map-nested-elt (agent-shell--state) '(:agent-config :session-meta))
+            :system-prompt (agent-shell--system-prompt))))
+
+(defun agent-shell--session-held-p (acp-error)
+  "Return non-nil when ACP-ERROR says another process writes the session.
+
+claude-agent-acp refuses `session/load', `session/resume' and
+`session/prompt' this way to a client naming \"sessionWriterGuard\",
+since two processes writing one transcript damage it.  For example:
+
+  ((code . -32600)
+   (message . \"This Claude session is in use by another ...\")
+   (data (reason . \"thread_active_writer\")
+         (held (entrypoint . \"cli\") (status . \"busy\"))))"
+  (let ((data (map-elt acp-error 'data)))
+    (and (listp data)
+         (equal (map-elt data 'reason) "thread_active_writer"))))
+
+(defvar agent-shell--session-held-retry-seconds 8.0
+  "Seconds to keep retrying the restore of a session another process holds.
+
+Reloading a shell starts the new agent while the old one still exits,
+which can take until `acp--shutdown-grace-period' has passed.")
+
+(cl-defun agent-shell--send-restore-request (&key request on-success on-failure deadline)
+  "Send REQUEST, restoring a session in the current shell.
+
+ON-SUCCESS and ON-FAILURE are as in `agent-shell--send-request'.  While
+another process still holds the session (see
+`agent-shell--session-held-p'), retry until DEADLINE, a `float-time'
+defaulting to `agent-shell--session-held-retry-seconds' from now."
+  (let ((shell-buffer (current-buffer))
+        (client (map-elt (agent-shell--state) :client))
+        (deadline (or deadline
+                      (+ (float-time) agent-shell--session-held-retry-seconds))))
+    (agent-shell--send-request
+     :state (agent-shell--state)
+     :client client
+     :request request
+     :buffer shell-buffer
+     :on-success on-success
+     :on-failure
+     (lambda (acp-error raw-message)
+       (if (and (agent-shell--session-held-p acp-error)
+                (< (float-time) deadline))
+           (run-at-time 0.5 nil
+                        (lambda ()
+                          (when (buffer-live-p shell-buffer)
+                            (with-current-buffer shell-buffer
+                              ;; Shut down or restarted meanwhile.
+                              (when (eq client (map-elt (agent-shell--state) :client))
+                                (agent-shell--send-restore-request
+                                 :request request
+                                 :on-success on-success
+                                 :on-failure on-failure
+                                 :deadline deadline))))))
+         (funcall on-failure acp-error raw-message))))))
+
 (cl-defun agent-shell--initiate-session-resume-by-id (&key session-id session-title on-session-init on-failure)
   "Resume or load session SESSION-ID, then call ON-SESSION-INIT.
 
@@ -13653,25 +13939,9 @@ the shell (see `agent-shell--fail-shell')."
     (when (and use-load (agent-shell--has-pending-restore-p (agent-shell--state)))
       (map-put! (agent-shell--state) :pending-restore
                 (agent-shell--make-pending-restore session-id)))
-    (agent-shell--send-request
-     :state (agent-shell--state)
-     :client (map-elt (agent-shell--state) :client)
-     :request (let ((cwd (agent-shell--resolve-path (agent-shell-cwd)))
-                    (mcp-servers (agent-shell--mcp-servers)))
-                (if use-load
-                    (acp-make-session-load-request
-                     :session-id session-id
-                     :cwd cwd
-                     :mcp-servers mcp-servers
-                     :meta (map-nested-elt (agent-shell--state) '(:agent-config :session-meta))
-                     :system-prompt (agent-shell--system-prompt))
-                  (acp-make-session-resume-request
-                   :session-id session-id
-                   :cwd cwd
-                   :mcp-servers mcp-servers
-                   :meta (map-nested-elt (agent-shell--state) '(:agent-config :session-meta))
-                   :system-prompt (agent-shell--system-prompt))))
-     :buffer (current-buffer)
+    (agent-shell--send-restore-request
+     :request (agent-shell--make-session-restore-request
+               :session-id session-id :use-load use-load)
      :on-success (lambda (acp-load-response)
                    (agent-shell--set-session-from-response
                     :acp-response acp-load-response
@@ -13765,15 +14035,16 @@ when given, forks before that session cursor instead."
   (agent-shell--send-request
    :state (agent-shell--state)
    :client (map-elt (agent-shell--state) :client)
-   :request (agent-shell--make-session-fork-request
-             :session-id session-id
-             :cwd (agent-shell--resolve-path (agent-shell-cwd))
-             :mcp-servers (agent-shell--mcp-servers)
-             :meta (agent-shell--fork-request-meta
-                    (map-nested-elt (agent-shell--state) '(:agent-config :session-meta))
-                    (unless cursor-id message-id))
-             :system-prompt (agent-shell--system-prompt)
-             :cursor-id cursor-id)
+   :request (agent-shell--with-additional-directories
+             (agent-shell--make-session-fork-request
+              :session-id session-id
+              :cwd (agent-shell--resolve-path (agent-shell-cwd))
+              :mcp-servers (agent-shell--mcp-servers)
+              :meta (agent-shell--fork-request-meta
+                     (map-nested-elt (agent-shell--state) '(:agent-config :session-meta))
+                     (unless cursor-id message-id))
+              :system-prompt (agent-shell--system-prompt)
+              :cursor-id cursor-id))
    :buffer (current-buffer)
    :on-success (lambda (acp-fork-response)
                  (let ((new-session-id (map-elt acp-fork-response 'sessionId)))
@@ -14043,25 +14314,9 @@ again with ARCHIVED \"all\"."
                                               (agent-shell--has-pending-restore-p (agent-shell--state)))
                                      (map-put! (agent-shell--state) :pending-restore
                                                (agent-shell--make-pending-restore acp-session-id)))
-                                   (agent-shell--send-request
-                                    :state (agent-shell--state)
-                                    :client (map-elt (agent-shell--state) :client)
-                                    :request (let ((cwd (agent-shell--resolve-path (agent-shell-cwd)))
-                                                   (mcp-servers (agent-shell--mcp-servers)))
-                                               (if use-load
-                                                   (acp-make-session-load-request
-                                                    :session-id acp-session-id
-                                                    :cwd cwd
-                                                    :mcp-servers mcp-servers
-                                                    :meta (map-nested-elt (agent-shell--state) '(:agent-config :session-meta))
-                                                    :system-prompt (agent-shell--system-prompt))
-                                                 (acp-make-session-resume-request
-                                                  :session-id acp-session-id
-                                                  :cwd cwd
-                                                  :mcp-servers mcp-servers
-                                                  :meta (map-nested-elt (agent-shell--state) '(:agent-config :session-meta))
-                                                  :system-prompt (agent-shell--system-prompt))))
-                                    :buffer (current-buffer)
+                                   (agent-shell--send-restore-request
+                                    :request (agent-shell--make-session-restore-request
+                                              :session-id acp-session-id :use-load use-load)
                                     :on-success (lambda (acp-load-response)
                                                   (agent-shell--set-session-from-response
                                                    :acp-response acp-load-response
@@ -14749,6 +15004,45 @@ reads the buffer's prompt capabilities."
       (agent-shell--display-attached-files attached-files))
     content-blocks))
 
+(defun agent-shell--with-file-change-request (state request)
+  "Return prompt REQUEST asking which files its turn changes.
+
+Records the request id in STATE for `agent-shell--note-file-changes' to
+match.  Returns REQUEST as is when STATE's agent does not advertise the
+AIR `agentFileChangeReport' extension."
+  (if (map-elt state :supports-file-change-report)
+      (let ((request-id (format "agent-shell-%s-%d"
+                                (format-time-string "%s-%N")
+                                (or (map-elt state :request-count) 0))))
+        (setf (map-elt state :file-change-request-id) request-id)
+        (list (assq :method request)
+              (cons :params
+                    (append (map-elt request :params)
+                            `((_meta (jetbrains
+                                      (air (agentFileChangeReportRequest
+                                            (version . 1)
+                                            (requestId . ,request-id))))))))))
+    request))
+
+(defun agent-shell--note-file-changes (state report)
+  "Emit `files-changed' for REPORT, an AIR `agentFileChangeReport'.
+
+Only a report answering STATE's latest request counts, once, and only
+when it names files: an unavailable report (a cancelled turn, say)
+tells nothing."
+  (when (and (map-elt report 'requestId)
+             (equal (map-elt report 'requestId)
+                    (map-elt state :file-change-request-id)))
+    (setf (map-elt state :file-change-request-id) nil)
+    (when-let* (((equal (map-elt report 'status) "reported"))
+                (paths (append (map-elt report 'paths) nil)))
+      (with-current-buffer (map-elt state :buffer)
+        (agent-shell--emit-event
+         :event 'files-changed
+         :data (list (cons :paths (mapcar #'agent-shell--resolve-path paths))
+                     (cons :complete (eq (map-elt report 'declaredComplete) t))
+                     (cons :truncated (eq (map-elt report 'truncated) t))))))))
+
 (cl-defun agent-shell--send-command (&key prompt shell-buffer)
   "Send PROMPT to agent using SHELL-BUFFER."
   (let* ((expanded-prompt (agent-shell--expand-truncated-regions prompt))
@@ -14798,9 +15092,11 @@ reads the buffer's prompt capabilities."
     (agent-shell--send-request
      :state agent-shell--state
      :client (map-elt agent-shell--state :client)
-     :request (acp-make-session-prompt-request
-               :session-id (map-nested-elt agent-shell--state '(:session :id))
-               :prompt content-blocks)
+     :request (agent-shell--with-file-change-request
+               agent-shell--state
+               (acp-make-session-prompt-request
+                :session-id (map-nested-elt agent-shell--state '(:session :id))
+                :prompt content-blocks))
      :buffer (current-buffer)
      :on-success (lambda (acp-response)
                    ;; Before the turn-end footer scans the fragment bodies.
@@ -16026,13 +16322,14 @@ Returns the matching action or nil if no match found."
 (defun agent-shell--diffs-title (diffs)
   "Return a header-line title for DIFFS.
 
-Returns the file name when DIFFS has a single entry, or a \"N files\"
-summary when it has several."
-  (cond ((null diffs) nil)
-        ((= (length diffs) 1)
-         (when-let* ((file (map-elt (car diffs) :file)))
-           (file-name-nondirectory file)))
-        (t (format "%d files" (length diffs)))))
+Returns the file name when DIFFS are all of one file, or a \"N files\"
+summary when they are of several."
+  (let ((files (seq-uniq (mapcar (lambda (diff) (map-elt diff :file)) diffs))))
+    (cond ((null diffs) nil)
+          ((= (length files) 1)
+           (when-let* ((file (car files)))
+             (file-name-nondirectory file)))
+          (t (format "%d files" (length files))))))
 
 (cl-defun agent-shell--make-diff-viewing-function (&key diffs actions client request-id state tool-call-id)
   "Create a diffing handler for the ACP CLIENT's REQUEST-ID and TOOL-CALL-ID.
@@ -17436,8 +17733,7 @@ For example:
      ((:model-id . \"haiku\") (:name . \"Haiku\"))))
   => \\='((\"Opus   (opus)   effort: low/max\" . \"opus\")
        (\"Haiku  (haiku)  no effort levels\" . \"haiku\"))"
-  (let ((columns (list (lambda (model)
-                         (map-elt model :name))
+  (let ((columns (list #'agent-shell--config-option-value-display-name
                        (lambda (model)
                          (format "(%s)" (map-elt model :model-id))))))
     (when (seq-some (lambda (model) (map-elt model :reasoning-efforts)) models)
@@ -17507,12 +17803,13 @@ Optionally, get notified of completion with ON-SUCCESS function."
     (user-error "Agent does not advertise a thought level option for this session"))
   (let* ((current-id (agent-shell--current-thought-level-id (agent-shell--state)))
          (option (agent-shell--config-option-by-category (agent-shell--state) "thought_level"))
-         (default-name (and current-id
-                            (agent-shell--config-option-value-name option current-id)))
          (choices (mapcar (lambda (value)
-                            (cons (map-elt value :name)
+                            (cons (agent-shell--config-option-value-display-name value)
                                   (map-elt value :value)))
                           (agent-shell--get-available-thought-levels (agent-shell--state))))
+         (default-name (when current-id
+                         (or (car (rassoc current-id choices))
+                             (agent-shell--config-option-value-name option current-id))))
          (selection (completing-read "Set thought level: "
                                      (mapcar #'car choices)
                                      nil t nil nil default-name))
@@ -17713,7 +18010,10 @@ Example output:
                                  'font-lock-face 'agent-shell-list-name))
                    (when (map-elt model :model-id)
                      (propertize (format " (id: %s)" (map-elt model :model-id))
-                                 'font-lock-face 'agent-shell-list-name))))
+                                 'font-lock-face 'agent-shell-list-name))
+                   (when (map-elt model :recommended)
+                     (propertize " (recommended)"
+                                 'font-lock-face 'agent-shell-secondary))))
             (desc (when (map-elt model :description)
                     (propertize (map-elt model :description)
                                 'font-lock-face 'agent-shell-secondary))))

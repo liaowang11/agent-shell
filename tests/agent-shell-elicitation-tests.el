@@ -723,12 +723,11 @@ JSON-RPC id."
 (ert-deftest agent-shell-elicitation-rejects-unadvertised-mode-test ()
   "A mode we never advertised is an invalid-params error, not a form.
 
-We advertise `form' only, so `url' is one the agent should not have
-sent; answering it would claim a capability we do not have."
+Answering it would claim a capability we do not have."
   (agent-shell-elicitation-tests--with-shell (state sent bodies)
     (agent-shell--on-request
      :state state
-     :acp-request (agent-shell-elicitation-tests--request :id 5 :mode "url"))
+     :acp-request (agent-shell-elicitation-tests--request :id 5 :mode "hologram"))
     (should (equal (map-elt (seq-first sent) :request-id) 5))
     (should (equal (map-nested-elt (seq-first sent) '(:error code)) -32602))
     (should-not bodies)
@@ -1007,10 +1006,10 @@ it, so removing the form would erase the only account of what was asked."
 
 ;;; Capability
 
-(ert-deftest agent-shell-elicitation-capability-advertises-form-only-test ()
-  "The handshake advertises `form' elicitation.
+(ert-deftest agent-shell-elicitation-capability-advertises-both-modes-test ()
+  "The handshake advertises `form' and `url' elicitation.
 
-Unadvertised, a conforming agent never raises a form to begin with."
+Unadvertised, a conforming agent never raises one to begin with."
   (cl-flet ((elicitation ()
               (let (sent)
                 (with-temp-buffer
@@ -1026,7 +1025,7 @@ Unadvertised, a conforming agent never raises a form to begin with."
                        :shell-buffer (current-buffer)
                        :on-initiated #'ignore))))
                 (map-nested-elt sent '(:params clientCapabilities elicitation)))))
-    (should (equal (json-serialize (elicitation)) "{\"form\":{}}"))))
+    (should (equal (json-serialize (elicitation)) "{\"form\":{},\"url\":{}}"))))
 
 
 ;;; Keys and navigation
@@ -1938,6 +1937,164 @@ stored, but not which one the agent asked most recently."
                  (list (cons :status "in_progress")
                        (cons :kind "other")
                        (cons :raw-input two-q-input))))))
+
+;;; Links
+
+(defconst agent-shell-elicitation-tests--url
+  "https://auth.example.com/authorize?client_id=a_b_c&state=s3cret"
+  "A sign-in link as an MCP server hands out.")
+
+(cl-defun agent-shell-elicitation-tests--raise-link (state &key (url agent-shell-elicitation-tests--url))
+  "Raise a link to URL in STATE, as claude-agent-acp does for an MCP sign-in."
+  (agent-shell--on-request
+   :state state
+   :acp-request `((id . 5)
+                  (method . "elicitation/create")
+                  (params . ((mode . "url")
+                             (sessionId . "session-1")
+                             (message . "Authenticate with MCP server linear")
+                             (url . ,url)
+                             (elicitationId . "mcp-oauth-1"))))))
+
+(defun agent-shell-elicitation-tests--notify (state method params)
+  "Dispatch the notification METHOD with PARAMS to STATE."
+  (agent-shell--on-notification
+   :state state :acp-notification `((method . ,method) (params . ,params))))
+
+(cl-defmacro agent-shell-elicitation-tests--with-link ((state sent bodies opened) &rest body)
+  "Run BODY as `agent-shell-elicitation-tests--with-shell' does.
+STATE, SENT and BODIES are as there, and OPENED collects opened URLs."
+  (declare (indent 1) (debug t))
+  `(agent-shell-elicitation-tests--with-shell (,state ,sent ,bodies)
+     (setq ,state (append (list (cons :request-count 3) (cons :last-activity-time nil)) ,state))
+     (let ((,opened nil))
+       (cl-letf (((symbol-function 'browse-url)
+                  (lambda (url &rest _) (push url ,opened)))
+                 ((symbol-function 'agent-shell-interrupt)
+                  (lambda (&rest _) (error "Interrupted"))))
+         ,@body))))
+
+(ert-deftest agent-shell-elicitation-link-shows-before-it-opens-test ()
+  "A link is shown in full and opened only once the user says so."
+  (agent-shell-elicitation-tests--with-link (state sent bodies opened)
+    (agent-shell-elicitation-tests--raise-link state)
+    (should-not opened)
+    (should-not sent)
+    (let ((body (substring-no-properties (car bodies))))
+      (should (string-search agent-shell-elicitation-tests--url body))
+      (should (string-search "Authenticate with MCP server linear" body))
+      (should (string-search "Open in browser" body)))
+    (agent-shell-elicitation-submit)
+    (should (equal opened (list agent-shell-elicitation-tests--url)))
+    ;; An accepted link has no content, unlike an accepted form.
+    (should (equal sent '(((:request-id . 5) (:result . ((action . "accept")))))))
+    (should (string-search "waiting for auth.example.com"
+                           (substring-no-properties (car bodies))))
+    (agent-shell-elicitation-tests--notify
+     state "elicitation/complete" '((elicitationId . "mcp-oauth-1")))
+    (should (= (length sent) 1))
+    (should (string-search "Finished (auth.example.com)"
+                           (substring-no-properties (car bodies))))
+    (should-not (string-search "s3cret" (car bodies)))))
+
+(ert-deftest agent-shell-elicitation-link-stays-pending-when-browser-fails-test ()
+  "The agent is not told a link was opened when it was not."
+  (agent-shell-elicitation-tests--with-link (state sent bodies opened)
+    (agent-shell-elicitation-tests--raise-link state)
+    (cl-letf (((symbol-function 'browse-url)
+               (lambda (&rest _) (user-error "No browser"))))
+      (should-error (agent-shell-elicitation-submit) :type 'user-error))
+    (should-not sent)
+    (should (eq (map-elt (agent-shell-elicitation--get state 5) :status) 'pending))))
+
+(ert-deftest agent-shell-elicitation-link-can-be-copied-test ()
+  "Copying a link accepts it, leaving the opening to the user."
+  (agent-shell-elicitation-tests--with-link (state sent bodies opened)
+    (let ((kill-ring nil) (interprogram-cut-function nil))
+      (agent-shell-elicitation-tests--raise-link state)
+      (agent-shell-elicitation--perform '((:id . 5) (:action . copy-url)) t)
+      (should (equal (current-kill 0) agent-shell-elicitation-tests--url))
+      (should-not opened)
+      (should (equal (map-nested-elt (car sent) '(:result action)) "accept")))))
+
+(ert-deftest agent-shell-elicitation-declining-a-link-keeps-the-turn-test ()
+  "Declining one sign-in answers it without interrupting anything."
+  (agent-shell-elicitation-tests--with-link (state sent bodies opened)
+    (agent-shell-elicitation-tests--raise-link state)
+    (agent-shell-elicitation-decline)
+    (should (equal sent '(((:request-id . 5) (:result . ((action . "decline")))))))
+    (should-not opened)))
+
+(ert-deftest agent-shell-elicitation-link-refuses-other-schemes-test ()
+  "Only web links are offered, since `browse-url' opens anything."
+  (dolist (url '("file:///etc/passwd" "javascript:alert(1)" "vscode://x"
+                 "https://a.example\nfile:///x" "" nil))
+    (agent-shell-elicitation-tests--with-link (state sent bodies opened)
+      (agent-shell-elicitation-tests--raise-link state :url url)
+      (should (equal (map-nested-elt (car sent) '(:error code)) -32602))
+      (should-not bodies)
+      (should-not (agent-shell-elicitation--get state 5)))))
+
+(ert-deftest agent-shell-elicitation-link-outside-a-turn-is-out-of-the-way-test ()
+  "A sign-in raised between turns leaves point alone and survives turns.
+
+Claude raises MCP sign-ins right after session setup, when the user may
+be typing the first prompt."
+  (agent-shell-elicitation-tests--with-link (state sent bodies opened)
+    (let ((rendered nil))
+      (cl-letf (((symbol-function 'agent-shell--update-fragment)
+                 (lambda (&rest args)
+                   (push args rendered)
+                   (push (plist-get args :body) bodies)))
+                ((symbol-function 'agent-shell-elicitation--jump-in-all-buffers)
+                 (lambda (&rest _) (error "Moved point")))
+                ((symbol-function 'agent-shell--jump-to-latest-pending-prompt-in-all-buffers)
+                 (lambda (&rest _) (error "Moved point"))))
+        (agent-shell-elicitation-tests--raise-link state)
+        (should (plist-get (car rendered) :above-last-prompt))
+        ;; No turn is held up, and no later answer jumps back here.
+        (should-not (map-elt state :active-requests))
+        (should-not (agent-shell-elicitation--pending-p))
+        (should-not (text-property-any 0 (length (car bodies))
+                                       'agent-shell-elicitation-form-start t (car bodies)))
+        ;; A turn runs, is interrupted, fails and ends.
+        (map-put! state :request-count 4)
+        (agent-shell-elicitation--cancel-pending :state state)
+        (agent-shell-elicitation--abandon-pending :state state)
+        (agent-shell-elicitation--clear :state state)
+        (should-not sent)
+        ;; Signed in elsewhere: the card of turn 3 is what settles.
+        (agent-shell-elicitation-tests--notify
+         state "elicitation/complete" '((elicitationId . "mcp-oauth-1")))
+        (should (equal (map-nested-elt (car sent) '(:result action)) "accept"))
+        (should (equal (mapcar (lambda (args) (plist-get args :namespace-id)) rendered)
+                       '(3 3)))
+        (agent-shell-elicitation--clear :state state)
+        (should-not (map-elt state :elicitations))))))
+
+(ert-deftest agent-shell-elicitation-link-from-a-turn-outlives-it-test ()
+  "A sign-in a turn raised holds that turn up, but not the next."
+  (agent-shell-elicitation-tests--with-link (state sent bodies opened)
+    (map-put! state :active-requests '(((:method . "session/prompt"))))
+    (agent-shell-elicitation-tests--raise-link state)
+    (should (agent-shell-elicitation--pending-p))
+    (map-put! state :active-requests nil)
+    (agent-shell-elicitation--clear :state state)
+    (should-not (agent-shell-elicitation--pending-p))
+    (should (eq (map-elt (agent-shell-elicitation--get state 5) :status) 'pending))))
+
+(ert-deftest agent-shell-elicitation-agent-withdraws-a-request-test ()
+  "A request the agent cancels is settled, leaving point alone."
+  (agent-shell-elicitation-tests--with-link (state sent bodies opened)
+    (cl-letf (((symbol-function 'agent-shell--jump-to-latest-pending-prompt-in-all-buffers)
+               (lambda (&rest _) (error "Moved point"))))
+      (agent-shell-elicitation-tests--raise-link state)
+      ;; Some other request of the agent's.
+      (agent-shell-elicitation-tests--notify state "$/cancel_request" '((requestId . 99)))
+      (should-not sent)
+      (agent-shell-elicitation-tests--notify state "$/cancel_request" '((requestId . 5)))
+      (should (equal sent '(((:request-id . 5) (:result . ((action . "cancel")))))))
+      (should (string-search "Cancelled" (car bodies))))))
 
 (provide 'agent-shell-elicitation-tests)
 

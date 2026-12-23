@@ -39,9 +39,15 @@
 ;; a response the schema forbids.  An agent that cares about the rest
 ;; rejects the answer and asks again.
 ;;
-;; URL mode (`elicitation.url') is a separate capability and is
-;; deliberately not advertised: agents must not send a mode the client
-;; did not ask for, so an agent will not send it.
+;; URL mode (`elicitation.url') asks the user to open a link instead, to
+;; sign in to an MCP server for example.  It renders as a card showing
+;; the message and the whole URL, which is only ever opened when the user
+;; says so.  Accepting means the link was opened, not that whatever is
+;; behind it is done: the agent reports that with a later
+;; `elicitation/complete' notification.  A link can arrive with no turn
+;; in flight (Claude raises MCP sign-ins right after session setup) and
+;; can outlive the turn it arrived in, so unlike a form it neither moves
+;; point then nor goes away when a turn ends.
 ;;
 ;; Form state lives in `agent-shell--state' under `:elicitations', keyed
 ;; by the JSON-RPC request id -- the only identifier every elicitation
@@ -63,6 +69,7 @@
 (require 'map)
 (require 'seq)
 (require 'text-property-search)
+(require 'url-parse)
 (eval-when-compile
   (require 'cl-lib))
 
@@ -88,6 +95,7 @@
 
 (defvar agent-shell--subagent-group)
 (defvar agent-shell--transcript-file)
+(defvar agent-shell-elicitation--stay)
 
 (defun agent-shell-elicitation--questionnaire-p (raw-input)
   "Return non-nil when RAW-INPUT is an ask-the-user questionnaire.
@@ -179,7 +187,7 @@ showing the same questions interactively just below it."
                      (equal (map-elt (cdr entry) :tool-call-id) tool-call-id)))
               (map-elt state :elicitations))))
 
-(defconst agent-shell-elicitation--advertised-modes '("form")
+(defconst agent-shell-elicitation--advertised-modes '("form" "url")
   "Elicitation modes this client advertises in `initialize'.
 
 An agent must not send a mode we did not advertise, so anything else
@@ -656,12 +664,13 @@ For example:
                                           :entries))))
               (agent-shell-elicitation--answerable fields) nil))
 
-(cl-defun agent-shell-elicitation--make-response (&key request-id action fields values)
+(cl-defun agent-shell-elicitation--make-response (&key request-id action url fields values)
   "Instantiate an \"elicitation/create\" response.
 
 REQUEST-ID is the id of the incoming request this answers.  ACTION is
 one of `accept', `decline' or `cancel'.  FIELDS and VALUES are only
-read for `accept', to build the response `content'.
+read for `accept', to build the response `content', which accepting a
+URL does not have.
 
 For example:
 
@@ -670,7 +679,7 @@ For example:
   (unless request-id
     (error ":request-id is required"))
   `((:request-id . ,request-id)
-    (:result . ,(if (eq action 'accept)
+    (:result . ,(if (and (eq action 'accept) (not url))
                     `((action . "accept")
                       (content . ,(agent-shell-elicitation--make-content
                                    :fields fields :values values)))
@@ -692,17 +701,28 @@ Without this, `map-put!' fails on a mid-session package update."
 
 A form settles within the turn that raised it -- the agent is blocked
 on the answer until it does -- so nothing here is still awaiting one.
-A subagent's form is kept while pending, as the subagent can outlive the
-turn.
+A link does not: one not opened yet, or opened and not reported
+complete, is kept.  Nor does a subagent's form, as the subagent can
+outlive the turn.
 Settled entries are cleared alongside `:tool-calls' rather than kept:
 the rendered text is already correct and the transcript already has the
 answer, so there is nothing left to look up."
   (agent-shell-elicitation--ensure-state state)
   (map-put! state :elicitations
             (seq-filter (lambda (entry)
-                          (and (map-elt (cdr entry) :subagent-session-id)
-                               (eq (map-elt (cdr entry) :status) 'pending)))
+                          (if (map-elt (cdr entry) :url)
+                              (and (memq (map-elt (cdr entry) :status) '(pending answered))
+                                   (not (map-elt (cdr entry) :completed)))
+                            (and (map-elt (cdr entry) :subagent-session-id)
+                                 (eq (map-elt (cdr entry) :status) 'pending))))
                         (map-elt state :elicitations)))
+  (dolist (entry (copy-sequence (map-elt state :elicitations)))
+    (when (and (map-elt (cdr entry) :url)
+               (not (map-elt (cdr entry) :out-of-turn)))
+      (agent-shell-elicitation--put
+       state (car entry)
+       (agent-shell-elicitation--assoc-put (cdr entry) :out-of-turn t))
+      (agent-shell-elicitation--render :state state :id (car entry))))
   (map-put! state :active-requests
             (seq-remove (lambda (request)
                           (equal (map-elt request :method) "elicitation/create"))
@@ -725,11 +745,13 @@ answer, so there is nothing left to look up."
              (map-elt state :elicitations) id elicitation)))
 
 (cl-defun agent-shell-elicitation--pending-p (&key shell-buffer)
-  "Return non-nil if an elicitation is awaiting an answer.
+  "Return non-nil if an elicitation is holding a turn up for an answer.
+A link that arrived outside any turn holds none up.
 When SHELL-BUFFER is non-nil, check that buffer instead of the current one."
   (with-current-buffer (or shell-buffer (current-buffer))
     (seq-some (lambda (entry)
-                (eq (map-elt (cdr entry) :status) 'pending))
+                (and (eq (map-elt (cdr entry) :status) 'pending)
+                     (not (map-elt (cdr entry) :out-of-turn))))
               (map-elt (agent-shell--state) :elicitations))))
 
 (defun agent-shell-elicitation--shell-buffer ()
@@ -826,7 +848,7 @@ ID identifies the elicitation, KEY the field within it and VALUE the
 option within that field, so `agent-shell-elicitation-act' can look the
 authoritative entry up rather than close over it.  ACTION names what
 invoking the control does: `select', `toggle', `read', `custom',
-`preview', `submit' or `decline'.  HINT is a verb echoed when the cursor enters
+`preview', `submit', `copy-url' or `decline'.  HINT is a verb echoed when the cursor enters
 TEXT.
 
 HELP is offered as `help-echo', which `display-local-help' reads out, so
@@ -1327,6 +1349,62 @@ missing field rather than sending an invalid response."
               :hint "decline this form"))))
      "\n\n")))
 
+(defun agent-shell-elicitation--url-host (url)
+  "Return the host of URL.
+For example, \"https://example.com/login?state=1\" returns
+\"example.com\"."
+  (url-host (url-generic-parse-url url)))
+
+(defun agent-shell-elicitation--make-url-buttons (elicitation)
+  "Return the button row of ELICITATION, a link."
+  (concat
+   agent-shell-elicitation--indent
+   (string-join
+    (seq-map (pcase-lambda (`(,label ,action ,hint))
+               (agent-shell-elicitation--make-control
+                :text (agent-shell-elicitation--box label)
+                :id (map-elt elicitation :id) :action action :hint hint))
+             (list (list (agent-shell-elicitation--key-label
+                          "Open in browser" #'agent-shell-elicitation-submit)
+                         'submit "open this link in the browser")
+                   (list "Copy URL" 'copy-url "copy this link to open it yourself")
+                   (list (agent-shell-elicitation--key-label
+                          "Decline" #'agent-shell-elicitation-decline)
+                         'decline "decline to open this link")))
+    " ")))
+
+(defun agent-shell-elicitation--make-url-settled-text (elicitation)
+  "Return what became of ELICITATION, a link, naming only its host.
+
+The full URL is left out, since this goes to the transcript too and a
+sign-in URL carries one-time secrets."
+  (concat agent-shell-elicitation--indent
+          (pcase (map-elt elicitation :status)
+            ('answered
+             (format (if (map-elt elicitation :completed)
+                         "Finished (%s)"
+                       "Link accepted, waiting for %s")
+                     (agent-shell-elicitation--url-host (map-elt elicitation :url))))
+            ('declined "Declined")
+            (_ "Cancelled"))))
+
+(defun agent-shell-elicitation--make-url-texts (elicitation)
+  "Return ELICITATION's sections, a link, one string each.
+
+The URL shows in full while it can still be needed, so the user sees
+where it leads before opening it, and can open it again after."
+  (let ((pending (eq (map-elt elicitation :status) 'pending))
+        (link (propertize (concat agent-shell-elicitation--indent
+                                  (map-elt elicitation :url))
+                          'font-lock-face 'link)))
+    (cond (pending
+           (list link (agent-shell-elicitation--make-url-buttons elicitation)))
+          ((and (eq (map-elt elicitation :status) 'answered)
+                (not (map-elt elicitation :completed)))
+           (list link (agent-shell-elicitation--make-url-settled-text elicitation)))
+          (t
+           (list (agent-shell-elicitation--make-url-settled-text elicitation))))))
+
 (defun agent-shell-elicitation--make-answer-texts (elicitation)
   "Return one \"Question: answer\" string per question ELICITATION answered.
 
@@ -1364,14 +1442,16 @@ the wire can never disagree."
 
 Unlike a permission dialog, which deletes its fragment on answer, a
 settled form stays on screen showing what was sent."
-  (pcase (map-elt elicitation :status)
-    ('answered
-     (if-let* ((answers (agent-shell-elicitation--make-answer-lines elicitation)))
-         (concat agent-shell-elicitation--indent "Answered\n\n"
-                 (string-join answers "\n"))
-       (concat agent-shell-elicitation--indent "Answered with no input")))
-    ('declined (concat agent-shell-elicitation--indent "Declined"))
-    (_ (concat agent-shell-elicitation--indent "Cancelled"))))
+  (if (map-elt elicitation :url)
+      (agent-shell-elicitation--make-url-settled-text elicitation)
+    (pcase (map-elt elicitation :status)
+      ('answered
+       (if-let* ((answers (agent-shell-elicitation--make-answer-lines elicitation)))
+           (concat agent-shell-elicitation--indent "Answered\n\n"
+                   (string-join answers "\n"))
+         (concat agent-shell-elicitation--indent "Answered with no input")))
+      ('declined (concat agent-shell-elicitation--indent "Declined"))
+      (_ (concat agent-shell-elicitation--indent "Cancelled")))))
 
 (defun agent-shell-elicitation--make-field-texts (elicitation)
   "Return ELICITATION's questions, one rendered block each.
@@ -1495,10 +1575,14 @@ For example:
                      (propertize (concat agent-shell-elicitation--indent message)
                                  'font-lock-face 'agent-shell-input
                                  'wrap-prefix agent-shell-elicitation--indent)))
-         (sections (if pending
-                       (append (agent-shell-elicitation--make-field-texts elicitation)
-                               (list (agent-shell-elicitation--make-buttons elicitation)))
-                     (list (agent-shell-elicitation--make-settled-text elicitation))))
+         (sections (cond
+                    ((map-elt elicitation :url)
+                     (agent-shell-elicitation--make-url-texts elicitation))
+                    (pending
+                     (append (agent-shell-elicitation--make-field-texts elicitation)
+                             (list (agent-shell-elicitation--make-buttons elicitation))))
+                    (t
+                     (list (agent-shell-elicitation--make-settled-text elicitation)))))
          (body (delq nil (cons question sections)))
          (text (format "╭─
 
@@ -1506,7 +1590,9 @@ For example:
 
 ╰─"
             (agent-shell-elicitation--add-wrap-prefixes
-             (string-join (cons (if (eq (map-elt elicitation :status) 'pending)
+             ;; A link from outside any turn is no jump target: answering
+             ;; a later permission would otherwise move point back to it.
+             (string-join (cons (if (and pending (not (map-elt elicitation :out-of-turn)))
                                     (agent-shell-elicitation--mark-form-start (car body))
                                   (car body))
                                 (cdr body))
@@ -1544,9 +1630,11 @@ For example, given STATE whose tool call \"toolu_1\" has the raw input
   "Handle an incoming \"elicitation/create\" ACP-REQUEST with STATE.
 
 Parses the requested schema into fields, stores them under the request
-id and renders the form.  A mode we never advertised is answered with
-an invalid-params error rather than rendered, since responding to it
-would claim a capability we do not have."
+id and renders the form.  A link is handled by
+`agent-shell-elicitation--on-url-request' instead.  A mode we never
+advertised is answered with an invalid-params error rather than
+rendered, since responding to it would claim a capability we do not
+have."
   (unless (member (map-nested-elt acp-request '(params mode))
                   agent-shell-elicitation--advertised-modes)
     (acp-send-response
@@ -1556,6 +1644,9 @@ would claim a capability we do not have."
                              :code -32602
                              :message (format "Unsupported elicitation mode: %s"
                                               (map-nested-elt acp-request '(params mode)))))))
+    (cl-return-from agent-shell-elicitation--on-create-request))
+  (when (equal (map-nested-elt acp-request '(params mode)) "url")
+    (agent-shell-elicitation--on-url-request :state state :acp-request acp-request)
     (cl-return-from agent-shell-elicitation--on-create-request))
   (let* ((request-id (map-elt acp-request 'id))
          (tool-call-id (map-nested-elt acp-request '(params toolCallId)))
@@ -1612,6 +1703,91 @@ would claim a capability we do not have."
       (agent-shell--emit-event :event 'elicitation-request :data data)
       (agent-shell--start-idle-timer :event 'elicitation-request :data data))
     (map-put! state :last-entry-type "elicitation/create")))
+
+(cl-defun agent-shell-elicitation--on-url-request (&key state acp-request)
+  "Handle ACP-REQUEST, an \"elicitation/create\" in \"url\" mode, with STATE.
+
+Renders a card offering the link.  Anything but an http(s) URL is
+answered with an invalid-params error, since `browse-url' would hand
+other schemes to whichever program claims them.
+
+For example, params of:
+
+  ((mode . \"url\")
+   (sessionId . \"session-1\")
+   (message . \"Authenticate with MCP server linear\")
+   (url . \"https://linear.app/oauth?state=1\")
+   (elicitationId . \"mcp-oauth-1\"))"
+  (let* ((request-id (map-elt acp-request 'id))
+         (message (map-nested-elt acp-request '(params message)))
+         (url (map-nested-elt acp-request '(params url)))
+         (out-of-turn (not (agent-shell--active-requests-p state)))
+         (data (list (cons :request-id request-id)
+                     (cons :tool-call-id (map-nested-elt acp-request '(params toolCallId)))
+                     (cons :message message)
+                     (cons :url url)
+                     (cons :meta (map-nested-elt acp-request '(params _meta))))))
+    (if (not (and (stringp url)
+                  (let ((case-fold-search t))
+                    (string-match-p "\\`https?://[^[:space:][:cntrl:]]+\\'" url))))
+        (acp-send-response
+         :client (map-elt state :client)
+         :response `((:request-id . ,request-id)
+                     (:error . ,(acp-make-error
+                                 :code -32602
+                                 :message "Only http and https URLs can be opened"))))
+      ;; Not tracked in `:active-requests': the agent may wait on a link
+      ;; for minutes with no turn in flight, and a turn that is in flight
+      ;; is tracked there already.
+      (agent-shell-elicitation--put
+       state request-id
+       (list (cons :id request-id)
+             (cons :message message)
+             (cons :subagent-session-id
+                   (car (agent-shell--session-subagent-group
+                         state (map-nested-elt acp-request '(params sessionId)))))
+             (cons :tool-call-id (map-nested-elt acp-request '(params toolCallId)))
+             (cons :url url)
+             (cons :elicitation-id (map-nested-elt acp-request '(params elicitationId)))
+             ;; Settled turns later, it must still replace this card.
+             (cons :namespace-id (map-elt state :request-count))
+             (cons :out-of-turn out-of-turn)
+             (cons :status 'pending)))
+      (agent-shell-elicitation--render :state state :id request-id)
+      (unless out-of-turn
+        (agent-shell-elicitation--jump-in-all-buffers :state state))
+      (with-current-buffer (map-elt state :buffer)
+        (agent-shell--emit-event :event 'elicitation-request :data data)
+        (agent-shell--start-idle-timer :event 'elicitation-request :data data))
+      (map-put! state :last-entry-type "elicitation/create"))))
+
+(cl-defun agent-shell-elicitation--complete (&key state elicitation-id)
+  "Settle the link ELICITATION-ID in STATE, which the agent reports done.
+
+Comes from an \"elicitation/complete\" notification.  A link still
+pending was opened some other way, so its request is accepted."
+  (when-let* ((elicitation-id)
+              (id (car (seq-find (lambda (entry)
+                                   (equal (map-elt (cdr entry) :elicitation-id)
+                                          elicitation-id))
+                                 (map-elt state :elicitations))))
+              ((memq (map-elt (agent-shell-elicitation--get state id) :status)
+                     '(pending answered))))
+    (agent-shell-elicitation--put
+     state id (agent-shell-elicitation--assoc-put
+               (agent-shell-elicitation--get state id) :completed t))
+    (let ((agent-shell-elicitation--stay t))
+      (unless (agent-shell-elicitation--respond :state state :id id :action 'accept)
+        (agent-shell-elicitation--render :state state :id id)))))
+
+(cl-defun agent-shell-elicitation--withdraw (&key state id)
+  "Cancel elicitation ID in STATE, which the agent no longer waits for.
+
+Comes from a \"$/cancel_request\" notification.  Leaves point alone,
+since the user did not answer anything.  Does nothing when ID is not a
+pending elicitation."
+  (let ((agent-shell-elicitation--stay t))
+    (agent-shell-elicitation--respond :state state :id id :action 'cancel)))
 
 (cl-defun agent-shell-elicitation--render (&key state id)
   "Re-render elicitation ID's form from STATE.
@@ -1703,6 +1879,7 @@ cannot respond to one request twice."
      :response (agent-shell-elicitation--make-response
                 :request-id id
                 :action action
+                :url (map-elt elicitation :url)
                 :fields (map-elt elicitation :fields)
                 :values (map-elt elicitation :values)))
     (agent-shell-elicitation--put
@@ -1740,7 +1917,7 @@ cannot respond to one request twice."
     t))
 
 (cl-defun agent-shell-elicitation--cancel-pending (&key state)
-  "Cancel every pending elicitation in STATE.
+  "Cancel every pending elicitation in STATE holding its turn up.
 
 Called from `agent-shell-interrupt': without it, interrupting a shell
 that is sitting on a form leaves the agent waiting for an answer that
@@ -1748,7 +1925,8 @@ is never coming.  A subagent's stays, as the subagent can keep running."
   (seq-reduce (lambda (cancelled entry)
                 ;; `or' with the answer first, so every form is visited
                 ;; rather than stopping at the first one cancelled.
-                (or (unless (map-elt (cdr entry) :subagent-session-id)
+                (or (unless (or (map-elt (cdr entry) :out-of-turn)
+                                (map-elt (cdr entry) :subagent-session-id))
                       (agent-shell-elicitation--respond
                        :state state :id (car entry) :action 'cancel))
                     cancelled))
@@ -1762,9 +1940,11 @@ is never coming.  A subagent's stays, as the subagent can keep running."
 
 For a turn that failed: the agent no longer waits for an answer and may
 no longer be running, but the forms on screen would still offer one.
-A subagent's form stays, as the subagent can keep running."
+A link from outside any turn stays, as it was not the turn's, and so
+does a subagent's form, as the subagent can keep running."
   (dolist (entry (copy-sequence (map-elt state :elicitations)))
-    (unless (map-elt (cdr entry) :subagent-session-id)
+    (unless (or (map-elt (cdr entry) :out-of-turn)
+                (map-elt (cdr entry) :subagent-session-id))
       (agent-shell-elicitation--abandon :state state :id (car entry)))))
 
 (cl-defun agent-shell-elicitation--abandon (&key state id)
@@ -1972,6 +2152,14 @@ where it was, in the prompt being typed in, say."
                (agent-shell-elicitation--read-value
                 :field (agent-shell-elicitation--field elicitation (map-elt control :key)))))))
           ('submit (agent-shell-elicitation--submit :state state :id id))
+          ('copy-url
+           (kill-new (map-elt elicitation :url))
+           (agent-shell-elicitation--respond :state state :id id :action 'accept)
+           (message "URL copied, open it to continue"))
+          ;; Declining a link turns down one sign-in, not the turn.
+          ((and 'decline (guard (map-elt elicitation :url)))
+           (agent-shell-elicitation--respond :state state :id id :action 'decline)
+           (message "Declined"))
           ('decline
            (agent-shell-elicitation--respond :state state :id id :action 'decline)
            (message "Declined")
@@ -2020,12 +2208,17 @@ The result has `:id' and `:key', and is nil outside a pending form."
 Read from `:active-requests', which gains a form when it arrives and
 loses it when it is answered.  Not from `:elicitations': storing a
 form moves it to the front, so its order says which one was touched
-last rather than which one the agent asked last."
+last rather than which one the agent asked last.  Links are not
+tracked there, so one is only returned when no form is pending."
   (with-current-buffer (agent-shell-elicitation--shell-buffer)
-    (map-elt (seq-find (lambda (request)
-                         (equal (map-elt request :method) "elicitation/create"))
-                       (map-elt (agent-shell--state) :active-requests))
-             :id)))
+    (or (map-elt (seq-find (lambda (request)
+                             (equal (map-elt request :method) "elicitation/create"))
+                           (map-elt (agent-shell--state) :active-requests))
+                 :id)
+        (car (seq-find (lambda (entry)
+                         (and (map-elt (cdr entry) :url)
+                              (eq (map-elt (cdr entry) :status) 'pending)))
+                       (map-elt (agent-shell--state) :elicitations))))))
 
 (defun agent-shell-elicitation--target ()
   "Return the form a command acts on, and whether point is on it.
@@ -2129,25 +2322,33 @@ Away from any form, decline the newest pending one."
   (agent-shell-elicitation--form-command 'decline))
 
 (cl-defun agent-shell-elicitation--submit (&key state id)
-  "Submit elicitation ID in STATE, or say why it cannot be submitted."
-  (if-let* ((blocker (agent-shell-elicitation--blocker
-                      (agent-shell-elicitation--get state id))))
-      (user-error "Cannot submit: %s" (cdr blocker))
-    (agent-shell-elicitation--respond :state state :id id :action 'accept)
-    (message "Answer sent")))
+  "Submit elicitation ID in STATE, or say why it cannot be submitted.
+Submitting a link opens it in the browser."
+  (let ((elicitation (agent-shell-elicitation--get state id)))
+    (if-let* ((blocker (agent-shell-elicitation--blocker elicitation)))
+        (user-error "Cannot submit: %s" (cdr blocker))
+      ;; Opened first, so a browser that fails to start leaves the link
+      ;; pending.
+      (when (map-elt elicitation :url)
+        (browse-url (map-elt elicitation :url)))
+      (agent-shell-elicitation--respond :state state :id id :action 'accept)
+      (message (if (map-elt elicitation :url) "Opened in browser" "Answer sent")))))
 
 (defun agent-shell-elicitation-interrupt ()
   "Interrupt the shell backing the form at point.
 
 Bound on the form's own controls so the usual interrupt key still works
 there, where `agent-shell-mode-map' is shadowed by the form's keymap.
-On a subagent's form, which an interrupt leaves open, only the form is
-cancelled."
+On a link from outside any turn there is nothing to interrupt, so only
+the link is cancelled.  So is a subagent's form, which an interrupt
+leaves open."
   (declare (modes agent-shell-mode))
   (interactive)
   (let ((id (map-elt (agent-shell-elicitation--scope-at-point) :id)))
     (with-current-buffer (agent-shell-elicitation--shell-buffer)
-      (if (map-nested-elt (agent-shell--state) (list :elicitations id :subagent-session-id))
+      (if-let* ((elicitation (agent-shell-elicitation--get (agent-shell--state) id))
+                ((or (map-elt elicitation :out-of-turn)
+                     (map-elt elicitation :subagent-session-id))))
           (agent-shell-elicitation--respond
            :state (agent-shell--state) :id id :action 'cancel)
         (agent-shell-interrupt t)))))

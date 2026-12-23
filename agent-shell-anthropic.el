@@ -203,9 +203,12 @@ Returns an agent configuration alist using `agent-shell-make-agent-config'."
    ;; summary as its first user prompt.  `session.cursors' asks for the
    ;; `cursor_update' before each prompt, which
    ;; `agent-shell-edit-prompt-at-point' rewinds or forks at.
+   ;; `session.notices' gets hook messages, mode changes and warnings as
+   ;; `notice' updates rather than as text inside Claude's reply.
    :client-capabilities '((subagents . ())
                           (session . ((compaction . ())
-                                      (cursors . ()))))
+                                      (cursors . ())
+                                      (notices . ()))))
    :session-meta `((claudeCode
                     . ((options
                         . ((thinking

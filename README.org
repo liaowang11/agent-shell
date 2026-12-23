@@ -977,7 +977,7 @@ A subagent usually outlives the turn that spawned it.  Its row stays on the page
 
 The header counts the subagents still running.  =M-x agent-shell-subagents=, or =S= in the viewport, lists every subagent and background task of the session, running ones first and finished ones under a folded group.  In the list, =o= opens a subagent's buffer or a background task's output file, =j= jumps to its row where it was spawned, =x= stops a subagent or background task the agent marked stoppable, and =g= redraws.  The list keeps its reading position and window scroll when it refreshes.  From the viewport, =j= pages the viewport to that turn.  =M-x agent-shell-subagents-switch= opens a subagent's buffer by name, and =^= in a subagent buffer returns to whoever spawned it.
 
-A permission request from a subagent shows in the shell, headed "NAME needs approval", and in the subagent's buffer.  Answering either copy removes both.  In the shell's copy, =o= opens the subagent's buffer.  Rejecting answers only that request and leaves the main turn running.  A subagent's form is headed "NAME asks".  Both stay open, and can still be answered, after the turn ends.  They close by themselves only when the subagent is cancelled, the tool call behind them ends, or the agent exits.  Content from a session the agent never announced still renders in the shell, after a one-time notice naming the session.
+A permission request from a subagent shows in the shell, headed "NAME needs approval", and in the subagent's buffer.  Answering either copy removes both.  In the shell's copy, =o= opens the subagent's buffer.  Rejecting answers only that request and leaves the main turn running.  A subagent's form is headed "NAME asks".  Both stay open, and can still be answered, after the turn ends.  They close by themselves only when the subagent is cancelled, the tool call behind them ends, or the agent withdraws them or exits.  Content from a session the agent never announced still renders in the shell, after a one-time notice naming the session.
 
 Each subagent also gets a transcript file of its own, in a =subagents/= directory beside the shell's transcript.  The shell's transcript records each spawn and each end, with a link to the subagent's file.
 
@@ -1330,6 +1330,7 @@ nonblank content also folds the current group.
 | Custom variable                                  | Description                                                                     |
 |--------------------------------------------------+---------------------------------------------------------------------------------|
 | agent-shell-activity-group-expand-by-default     | When activity group sections should be expanded.                                |
+| agent-shell-additional-directories               | Directories the agent may work in besides the shell’s own.                      |
 | agent-shell-agent-configs                        | The known agent configurations.                                                 |
 | agent-shell-anthropic-authentication             | Configuration for Anthropic authentication.                                     |
 | agent-shell-anthropic-claude-acp-command         | Command and parameters for the Anthropic Claude client.                         |

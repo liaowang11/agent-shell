@@ -3718,11 +3718,13 @@ index 0000000..0000000 100644
                  '(((:old . "    };\n\n    plasma-manager = {};\n    emacs-overlay = {\n")
                     (:new . "    };\n\n    emacs-overlay = {\n")
                     (:file . "/home/ivan/code/flakes/flake.nix")
-                    (:line . 29))
+                    (:line . 29)
+                    (:new-line . 29))
                    ((:old . "              sharedNixSettings\n              inputs.plasma-manager.homeModules.plasma-manager\n              ./hosts/home.nix\n")
                     (:new . "              sharedNixSettings\n              ./hosts/home.nix\n")
                     (:file . "/home/ivan/code/flakes/flake.nix")
-                    (:line . 179))))))
+                    (:line . 179)
+                    (:new-line . 171))))))
 
 (ert-deftest agent-shell--diffs-line-stats-test ()
   "Test `agent-shell--diffs-line-stats' aggregates across diffs."
@@ -23210,6 +23212,54 @@ returning the `archived' argument of each listing, oldest first."
                (should (file-exists-p (expand-file-name "2026-10-02-10-00-00.md" dir)))
                (should (equal (funcall listed) '("all" "all")))))))
       (kill-buffer other))))
+
+;;; Additional directories
+
+(defun agent-shell-tests--session-setup-params (directories supported)
+  "Return the params of session/new, /load and /resume, as an alist by method.
+DIRECTORIES is `agent-shell-additional-directories', and SUPPORTED
+whether the agent advertised the capability."
+  (let* ((agent-shell-additional-directories directories)
+         (agent-shell--state (list (cons :supports-additional-directories supported)
+                                   (cons :agent-config nil)))
+         (new nil))
+    (cl-letf (((symbol-function 'agent-shell--state) (lambda () agent-shell--state))
+              ((symbol-function 'agent-shell-cwd) (lambda () "/src/frontend/"))
+              ((symbol-function 'agent-shell--mcp-servers) (lambda () []))
+              ((symbol-function 'agent-shell--update-bootstrapping-fragment) #'ignore)
+              ((symbol-function 'agent-shell--send-request)
+               (lambda (&rest args) (setq new (plist-get args :request)))))
+      (agent-shell--initiate-new-session :shell-buffer (current-buffer)
+                                         :on-session-init #'ignore)
+      (mapcar (lambda (request)
+                (cons (map-elt request :method) (map-elt request :params)))
+              (list new
+                    (agent-shell--make-session-restore-request
+                     :session-id "s1" :use-load t)
+                    (agent-shell--make-session-restore-request
+                     :session-id "s1"))))))
+
+(ert-deftest agent-shell-additional-directories-sent-with-every-session-test ()
+  "Creating, loading and resuming a session all name the extra directories.
+An agent drops the ones a restore leaves out."
+  (dolist (directories (list '("../backend" "/opt/shared/")
+                             (lambda () '("../backend" "/opt/shared/"))))
+    (let ((sent (agent-shell-tests--session-setup-params directories t)))
+      (should (equal (mapcar #'car sent)
+                     '("session/new" "session/load" "session/resume")))
+      (dolist (request sent)
+        (should (equal (map-elt (cdr request) 'additionalDirectories)
+                       ["/src/backend" "/opt/shared"]))
+        (should (equal (map-elt (cdr request) 'cwd) "/src/frontend"))))))
+
+(ert-deftest agent-shell-additional-directories-omitted-unless-supported-test ()
+  "An agent that does not advertise the capability is sent no such key."
+  (dolist (sent (list (agent-shell-tests--session-setup-params '("/opt") nil)
+                      (agent-shell-tests--session-setup-params nil t)))
+    (should (= (length sent) 3))
+    (dolist (request sent)
+      (should (map-elt (cdr request) 'cwd))
+      (should-not (assq 'additionalDirectories (cdr request))))))
 
 (provide 'agent-shell-tests)
 ;;; agent-shell-tests.el ends here

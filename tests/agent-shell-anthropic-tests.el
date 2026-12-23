@@ -222,5 +222,11 @@ the first user prompt."
                   (map-elt (map-elt config :client-capabilities) 'session)))
     (should (assq 'subagents (map-elt config :client-capabilities)))))
 
+(ert-deftest agent-shell-anthropic-claude-code-advertises-notices-test ()
+  "Claude Code sends hook messages and warnings as notices only when asked to."
+  (should (assq 'notices
+                (map-nested-elt (agent-shell-anthropic-make-claude-code-config)
+                                '(:client-capabilities session)))))
+
 (provide 'agent-shell-anthropic-tests)
 ;;; agent-shell-anthropic-tests.el ends here

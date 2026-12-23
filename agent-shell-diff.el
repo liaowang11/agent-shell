@@ -427,17 +427,22 @@ line index to move to within a matched block."
 
 DIFFS is a list of alists with :old, :new, :file and optional :line
 keys.  When DIFFS holds more than one entry, each section is preceded by
-a header naming the file.  Each section is tagged with
+a header naming the file, unless the section before it is another hunk
+of the same file (both have :new-line).  Each section is tagged with
 `agent-shell-diff-file' and, when present, `agent-shell-diff-line' text
 properties so `agent-shell-diff-open-file' can locate the change."
-  (let ((multiple (cdr diffs)))
+  (let ((multiple (cdr diffs))
+        (previous nil))
     (with-current-buffer buf
       (dolist (diff diffs)
         (unless (bobp)
           (insert "\n"))
         (let ((section-start (point))
               (file (map-elt diff :file)))
-          (when multiple
+          (when (and multiple
+                     (not (and (map-elt diff :new-line)
+                               (map-elt previous :new-line)
+                               (equal file (map-elt previous :file)))))
             (insert (propertize (concat (or file "changes") "\n")
                                 'face 'diff-file-header)))
           (insert (agent-shell-diff--diff-section-string
@@ -449,7 +454,8 @@ properties so `agent-shell-diff-open-file' can locate the change."
                                'agent-shell-diff-file file))
           (when-let* ((line (map-elt diff :line)))
             (put-text-property section-start (point)
-                               'agent-shell-diff-line line)))))))
+                               'agent-shell-diff-line line)))
+        (setq previous diff)))))
 
 (defun agent-shell-diff--diff-section-string (old new file)
   "Return a cleaned diff between OLD and NEW for FILE.

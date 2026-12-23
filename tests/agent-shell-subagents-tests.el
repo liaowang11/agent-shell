@@ -2133,6 +2133,27 @@ the subagent can keep running through all three."
     (should (agent-shell-tests--blocks-matching
              "-Q1" (agent-shell-tests--subagent-buffer "child")))))
 
+(ert-deftest agent-shell-permission-withdrawn-by-the-agent-test ()
+  "A permission request the agent cancels is settled, leaving point alone.
+
+claude-agent-acp and codex-acp send `$/cancel_request' for a permission
+request whose work stopped, the root's or a subagent's."
+  (agent-shell-tests--with-subagent-requests (send end-turn prompt)
+    (agent-shell-tests--raise-permission "root" 10 "R1")
+    (agent-shell-tests--raise-permission "child" 11 "C1")
+    (goto-char (point-min))
+    (dolist (request-id '(99 10 11 11))
+      (agent-shell--on-notification
+       :state agent-shell--state
+       :acp-notification `((method . "$/cancel_request")
+                           (params (requestId . ,request-id)))))
+    (should (equal agent-shell-tests--sent
+                   (list (agent-shell-tests--permission-answer 10)
+                         (agent-shell-tests--permission-answer 11))))
+    (should (equal (point) (point-min)))
+    (should-not (agent-shell--permission-pending-p))
+    (should-not (agent-shell-tests--blocks-matching "-permission-"))))
+
 (ert-deftest agent-shell-unknown-session-content-gets-one-notice-test ()
   "Content from a session nobody announced renders in the shell after a notice.
 

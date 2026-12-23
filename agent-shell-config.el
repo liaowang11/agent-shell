@@ -67,15 +67,42 @@ For example:
     (:category . ,(map-elt acp-option 'category))
     (:type . ,(map-elt acp-option 'type))
     (:current-value . ,(map-elt acp-option 'currentValue))
-    (:options . ,(seq-mapcat
-                  (lambda (acp-entry)
-                    (if (map-elt acp-entry 'group)
-                        (mapcar (lambda (acp-value)
-                                  (agent-shell--normalize-config-option-value
-                                   acp-value (map-elt acp-entry 'name)))
-                                (append (map-elt acp-entry 'options) nil))
-                      (list (agent-shell--normalize-config-option-value acp-entry))))
-                  (append (map-elt acp-option 'options) nil)))))
+    (:options . ,(agent-shell--mark-recommended-value
+                  (map-nested-elt acp-option '(_meta jetbrains air recommendedValue))
+                  (seq-mapcat
+                   (lambda (acp-entry)
+                     (if (map-elt acp-entry 'group)
+                         (mapcar (lambda (acp-value)
+                                   (agent-shell--normalize-config-option-value
+                                    acp-value (map-elt acp-entry 'name)))
+                                 (append (map-elt acp-entry 'options) nil))
+                       (list (agent-shell--normalize-config-option-value acp-entry))))
+                   (append (map-elt acp-option 'options) nil))))))
+
+(defun agent-shell--mark-recommended-value (recommended values)
+  "Return VALUES with :recommended t on the one whose :value is RECOMMENDED.
+
+claude-agent-acp names the model and effort it recommends at
+`_meta.jetbrains.air.recommendedValue', in place of a \"Default\" row.
+
+For example:
+
+  (agent-shell--mark-recommended-value
+   \"opus\" \\='(((:value . \"opus\")) ((:value . \"haiku\"))))
+  => \\='(((:value . \"opus\") (:recommended . t)) ((:value . \"haiku\")))"
+  (mapcar (lambda (value)
+            (if (and recommended (equal recommended (map-elt value :value)))
+                (append value '((:recommended . t)))
+              value))
+          values))
+
+(defun agent-shell--config-option-value-display-name (value)
+  "Return VALUE's :name, saying so when the agent recommends it.
+
+For example, ((:name . \"Opus\") (:recommended . t)) returns
+\"Opus (recommended)\"."
+  (concat (map-elt value :name)
+          (when (map-elt value :recommended) " (recommended)")))
 
 (defun agent-shell--normalize-config-option-value (acp-value &optional group)
   "Normalize ACP-VALUE (one entry of a config option) to an internal alist.
@@ -286,7 +313,8 @@ For example:
   "Return (LABEL . VALUE) completion choices for OPTION's values.
 
 LABEL is VALUE's :name, qualified with its :group when another value
-in OPTION shares that name, so every LABEL stays selectable.
+in OPTION shares that name, so every LABEL stays selectable, and with
+\"(recommended)\" when the agent recommends it.
 
 For example:
 
@@ -296,13 +324,16 @@ For example:
                     ((:value . \"opus\") (:name . \"Opus\"))))))
   => \\='((\"Sonnet (A)\" . ...) (\"Sonnet (B)\" . ...) (\"Opus\" . ...))"
   (mapcar (lambda (value)
-            (cons (if (and (map-elt value :group)
-                           (< 1 (seq-count (lambda (other)
-                                             (equal (map-elt other :name)
-                                                    (map-elt value :name)))
-                                           (map-elt option :options))))
-                      (format "%s (%s)" (map-elt value :name) (map-elt value :group))
-                    (map-elt value :name))
+            (cons (concat
+                   (map-elt value :name)
+                   (when (and (map-elt value :group)
+                              (< 1 (seq-count (lambda (other)
+                                                (equal (map-elt other :name)
+                                                       (map-elt value :name)))
+                                              (map-elt option :options))))
+                     (format " (%s)" (map-elt value :group)))
+                   (when (map-elt value :recommended)
+                     " (recommended)"))
                   value))
           (map-elt option :options)))
 
@@ -313,7 +344,8 @@ For example:
 
 Each value becomes an alist with :model-id, :name, and :description
 so existing model UI code works unchanged, plus :reasoning-efforts when
-the agent named the model's effort levels.
+the agent named the model's effort levels and :recommended when it
+recommends the model.
 
 For example:
 
@@ -329,7 +361,9 @@ For example:
                       (:name . ,(map-elt value :name))
                       (:description . ,(map-elt value :description)))
                     (when-let* ((efforts (map-elt value :reasoning-efforts)))
-                      `((:reasoning-efforts . ,efforts)))))
+                      `((:reasoning-efforts . ,efforts)))
+                    (when (map-elt value :recommended)
+                      '((:recommended . t)))))
           (map-elt option :options)))
 
 (defun agent-shell--config-option-as-modes (option)
@@ -426,9 +460,12 @@ labels are muted so they do not read as headings."
                         (propertize values-prefix 'font-lock-face 'agent-shell-secondary)
                         (string-join
                          (seq-map (lambda (value)
-                                    (agent-shell--config-option-value-label
-                                     (map-elt value :name)
-                                     (map-elt value :value)))
+                                    (concat
+                                     (agent-shell--config-option-value-label
+                                      (map-elt value :name)
+                                      (map-elt value :value))
+                                     (when (map-elt value :recommended)
+                                       " (recommended)")))
                                   options)
                          (concat "\n" (make-string (length values-prefix) ?\s)))))))
         (string-join (delq nil (list name current values)) "\n")))
