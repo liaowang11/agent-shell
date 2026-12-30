@@ -271,6 +271,7 @@ Returns an alist with insertion details or nil otherwise:
     (let ((frame (selected-frame))
           (insert-start nil)
           (insert-end nil)
+          (landing nil)
           (location nil))
       (with-current-buffer viewport-buffer
         (when (and override
@@ -323,8 +324,9 @@ Returns an alist with insertion details or nil otherwise:
             (let ((appended (agent-shell-viewport--append-text
                              text (or append (not (and (bolp) (eolp)))))))
               (setq insert-start (map-elt appended :start)
-                    insert-end (map-elt appended :end))
-              (goto-char (or (map-elt appended :landing) insert-end))
+                    insert-end (map-elt appended :end)
+                    landing (map-elt appended :landing))
+              (goto-char (or landing insert-end))
               (when append
                 (insert "\n\n"))))))
         ;; After the mode switches above, which is where a compose buffer
@@ -334,10 +336,10 @@ Returns an alist with insertion details or nil otherwise:
       (agent-shell--display-buffer viewport-buffer)
       (when location
         (goto-char location)
-        ;; Context goes in above point, so show as much of it as fits.
-        (if (string-empty-p text)
-            (agent-shell-viewport--recenter)
-          (agent-shell--show-input)))
+        ;; Point is above the new text: show as much of it as fits.
+        (if landing
+            (agent-shell--show-input)
+          (agent-shell-viewport--recenter)))
       (unless (eq frame (selected-frame))
         (agent-shell-viewport--update-header))
       `((:buffer . ,viewport-buffer)

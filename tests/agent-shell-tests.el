@@ -17109,7 +17109,7 @@ Text inserted without focus leaves the window alone."
        :busy t))))
 
 (ert-deftest agent-shell-viewport--show-buffer-shows-text-test ()
-  "Text appended to a draft is scrolled to in the compose buffer."
+  "Context landing below point is scrolled to in the compose buffer."
   (let* ((agent-shell-file-completion-enabled nil)
          (shell-buffer (generate-new-buffer "*agent-shell scroll test*"))
          (viewport-buffer (generate-new-buffer "*agent-shell scroll test* [viewport]"))
@@ -17125,12 +17125,12 @@ Text inserted without focus leaves the window alone."
             (switch-to-buffer viewport-buffer)
             (agent-shell-viewport-edit-mode)
             (agent-shell-viewport--initialize)
-            (insert lines)
+            (insert lines "\n\n")
             (set-window-start nil (point-min) t)
-            (agent-shell-viewport--show-buffer :append lines
+            (agent-shell-viewport--show-buffer :context lines
                                                :shell-buffer shell-buffer)
-            ;; Layout newline, draft and a blank line come before.
-            (should (= (line-number-at-pos) 103))
+            ;; Point is on the blank line after the layout newline and draft.
+            (should (= (line-number-at-pos) 102))
             (should (= (window-start) (pos-bol -1)))))
       (kill-buffer viewport-buffer)
       (kill-buffer shell-buffer))))
