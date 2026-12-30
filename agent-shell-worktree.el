@@ -28,11 +28,13 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'seq)
 (require 'subr-x)
 
 (declare-function agent-shell "agent-shell")
 (declare-function agent-shell--dot-subdir "agent-shell")
+(declare-function agent-shell--new-shell "agent-shell")
 
 ;; Word lists for generating random worktree names (Docker-style naming)
 (defconst agent-shell-worktree--adjectives
@@ -166,14 +168,18 @@ creating a worktree from a specific base SHA."
       (user-error "Failed to create worktree: %s" output))))
 
 ;;;###autoload
-(defun agent-shell-new-worktree-shell ()
+(cl-defun agent-shell-new-worktree-shell (&key config no-display)
   "Create a new git worktree and start an agent shell in it.
 
 The worktree is created under <main-worktree>/.agent-shell/worktrees/,
 using a randomly generated name (e.g., \"adoring-hawking\").
 
 The user is prompted to confirm or edit the worktree path before creation.
-The path must stay on the repository's host, which is where git runs."
+The path must stay on the repository's host, which is where git runs.
+
+When CONFIG is non-nil, use it instead of the preferred agent or
+prompting for one, and return the shell buffer.  When NO-DISPLAY is also
+non-nil, don't display that buffer."
   (interactive)
   (let* ((root (or (agent-shell-worktree--main-worktree-root)
                    (user-error "Not in a git repository")))
@@ -196,8 +202,12 @@ The path must stay on the repository's host, which is where git runs."
     (funcall agent-shell-worktree-create-function worktree-path)
     (unless (file-exists-p worktree-path)
       (user-error "Worktree was not created: %s" worktree-path))
-    (let ((default-directory worktree-path))
-      (agent-shell '(4)))))
+    (if config
+        (agent-shell--new-shell :location worktree-path
+                                :config config
+                                :no-display no-display)
+      (let ((default-directory worktree-path))
+        (agent-shell '(4))))))
 
 (provide 'agent-shell-worktree)
 

@@ -160,6 +160,35 @@
       (when (file-in-directory-p directory temporary-file-directory)
         (delete-directory directory t)))))
 
+(ert-deftest agent-shell-new-worktree-shell-starts-the-given-config-test ()
+  "Start CONFIG in the new worktree and return its shell buffer."
+  (let* ((directory (make-temp-file "agent-shell-worktree-config " t))
+         (main (expand-file-name "main" directory))
+         (expected (expand-file-name ".agent-shell/worktrees/topic" main))
+         (config '((:identifier . test-agent)))
+         (agent-shell-cwd-function nil)
+         (agent-shell-dot-subdir-function #'agent-shell--dot-subdir-in-repo)
+         (started nil))
+    (unwind-protect
+        (progn
+          (agent-shell-worktree-test--repository main)
+          (let ((default-directory (file-name-as-directory main)))
+            (cl-letf (((symbol-function 'agent-shell-worktree--generate-name) (lambda () "topic"))
+                      ((symbol-function 'read-directory-name)
+                       (lambda (_prompt directory &rest _) directory))
+                      ((symbol-function 'agent-shell)
+                       (lambda (&rest _) (ert-fail "Started the preferred agent")))
+                      ((symbol-function 'agent-shell--new-shell)
+                       (lambda (&rest args) (setq started args) 'shell-buffer)))
+              (should (eq (agent-shell-new-worktree-shell :config config :no-display t)
+                          'shell-buffer))))
+          (should (file-exists-p (expand-file-name ".git" expected)))
+          (should (file-equal-p (plist-get started :location) expected))
+          (should (eq (plist-get started :config) config))
+          (should (plist-get started :no-display)))
+      (when (file-in-directory-p directory temporary-file-directory)
+        (delete-directory directory t)))))
+
 (ert-deftest agent-shell-worktree-trailing-slash-failure-test ()
   "Signal an error when creation fails for a path with a trailing slash."
   (let* ((directory (make-temp-file "agent-shell-worktree-slash " t))
