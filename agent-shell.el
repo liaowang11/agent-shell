@@ -16387,11 +16387,17 @@ ACTIONS as per `agent-shell--make-permission-action'."
       (interactive)
       (if-let* ((existing (map-nested-elt state (list :tool-calls tool-call-id :diff-buffer)))
                 ((buffer-live-p existing)))
-          (pop-to-buffer existing '((display-buffer-reuse-window
-                                     display-buffer-use-some-window
-                                     display-buffer-same-window)))
+          (if-let* ((revisit (buffer-local-value 'agent-shell-diff-revisit-function
+                                                 existing)))
+              (with-current-buffer existing
+                (funcall revisit))
+            (pop-to-buffer existing '((display-buffer-reuse-window
+                                       display-buffer-use-some-window
+                                       display-buffer-same-window))))
         (let ((diff-buffer
-               (agent-shell-diff
+               (funcall
+                agent-shell-diff-function
+                :shell-buffer shell-buffer
                 :diffs diffs
                 :title (agent-shell--diffs-title diffs)
                 :on-accept (lambda ()

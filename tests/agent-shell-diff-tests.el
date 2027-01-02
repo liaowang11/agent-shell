@@ -370,6 +370,74 @@ point."
       (when (buffer-live-p shell-buf)
         (kill-buffer shell-buf)))))
 
+;;; Showing diffs with another viewer
+
+(defmacro agent-shell-diff-tests--with-view (args &rest body)
+  "Run BODY in a shell with an open permission request for an edit.
+ARGS names a function that views the edit, and the shell's state."
+  (declare (indent 1))
+  `(let* ((shell-buf (generate-new-buffer " *test-shell*"))
+          (state (list (cons :buffer shell-buf)
+                       (cons :tool-calls
+                             (list (cons "tc-1" (list (cons :status "pending")
+                                                      (cons :permission-request-id "req-1"))))))))
+     (unwind-protect
+         (with-current-buffer shell-buf
+           (setq major-mode 'agent-shell-mode)
+           (funcall (lambda ,args ,@body)
+                    (agent-shell--make-diff-viewing-function
+                     :diffs (list (list (cons :old "hello\n")
+                                        (cons :new "world\n")
+                                        (cons :file "/tmp/test.el")))
+                     :actions nil
+                     :client nil
+                     :request-id "req-1"
+                     :state state
+                     :tool-call-id "tc-1")
+                    state))
+       (agent-shell-diff-kill-buffer
+        (map-nested-elt state '(:tool-calls "tc-1" :diff-buffer)))
+       (kill-buffer shell-buf))))
+
+(ert-deftest agent-shell-diff-function-shows-diffs-test ()
+  "The function in `agent-shell-diff-function' replaces the built-in view.
+It gets what the built-in view gets, and the shell the edit belongs to."
+  (let* (given
+         (agent-shell-diff-function
+          (lambda (&rest args)
+            (setq given args)
+            (generate-new-buffer " *other viewer*"))))
+    (agent-shell-diff-tests--with-view (view state)
+      (with-temp-buffer
+        (funcall view))
+      (should (equal (plist-get given :diffs)
+                     '(((:old . "hello\n") (:new . "world\n") (:file . "/tmp/test.el")))))
+      (should (equal (plist-get given :title) "test.el"))
+      (should (eq (plist-get given :shell-buffer) (map-elt state :buffer)))
+      (should (seq-every-p #'functionp (list (plist-get given :on-accept)
+                                             (plist-get given :on-reject)
+                                             (plist-get given :on-exit))))
+      (should (equal (buffer-name (map-nested-elt state '(:tool-calls "tc-1" :diff-buffer)))
+                     " *other viewer*")))))
+
+(ert-deftest agent-shell-diff-revisit-function-test ()
+  "Viewing an edit again calls the function its viewer set for that."
+  (let* ((opened 0) revisited
+         (agent-shell-diff-function
+          (lambda (&rest _)
+            (setq opened (1+ opened))
+            (let ((buffer (generate-new-buffer " *other viewer*")))
+              (with-current-buffer buffer
+                (setq agent-shell-diff-revisit-function
+                      (lambda () (setq revisited (current-buffer)))))
+              buffer))))
+    (agent-shell-diff-tests--with-view (view state)
+      (funcall view)
+      (funcall view)
+      (should (= opened 1))
+      (should (eq revisited (map-nested-elt state '(:tool-calls "tc-1" :diff-buffer))))
+      (should-not (get-buffer-window revisited)))))
+
 (ert-deftest agent-shell-diff-killed-on-permission-response-test ()
   "Test that `agent-shell--send-permission-response' kills a tracked diff buffer."
   (let* ((diff-buf (agent-shell-diff

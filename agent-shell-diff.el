@@ -32,6 +32,33 @@
 (require 'diff-mode)
 (require 'agent-shell-faces)
 
+(defcustom agent-shell-diff-function #'agent-shell-diff
+  "Function that shows the edits of a permission request.
+
+Called in the buffer the request is viewed from, with the keywords of
+`agent-shell-diff' and :SHELL-BUFFER, the shell the edits belong to.
+Ignore keywords you don't know, as more may follow.  For example:
+
+  (cl-defun my-diff-view (&key diffs title on-accept on-reject on-exit
+                               shell-buffer &allow-other-keys)
+    ...)
+
+It returns a buffer that lives as long as the view does.  `agent-shell'
+pops to that buffer when the edits are viewed again, or calls its
+`agent-shell-diff-revisit-function'.
+
+`agent-shell' closes the view once the request needs no answer, for
+example because it was answered in the shell.  It kills the buffer with
+`agent-shell-diff-kill-buffer', which sets `agent-shell-diff--on-exit'
+to nil there first: ON-EXIT asks for an answer, so don't call it then."
+  :type 'function
+  :group 'agent-shell)
+
+(defvar-local agent-shell-diff-revisit-function nil
+  "Function that shows the view this buffer belongs to again.
+Called in the buffer with no arguments.  When nil, `agent-shell' pops to
+the buffer.  For views made by `agent-shell-diff-function'.")
+
 (defvar-local agent-shell-diff--on-exit nil
   "Function to call when the diff buffer is killed.
 
@@ -102,7 +129,7 @@ If BUFFER is not live, do nothing."
               (kill-buffer buf)))))
     (user-error "No reject command available in this buffer")))
 
-(cl-defun agent-shell-diff (&key diffs on-exit on-accept on-reject title)
+(cl-defun agent-shell-diff (&key diffs on-exit on-accept on-reject title &allow-other-keys)
   "Display one or more diffs in a buffer.
 
 Creates a new buffer showing the differences using
