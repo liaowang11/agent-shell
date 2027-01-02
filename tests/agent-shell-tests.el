@@ -3568,6 +3568,21 @@ opened it named what it does, and that outranks both the setting and this."
           (setq has-diff-face t)))
       (should has-diff-face))))
 
+(ert-deftest agent-shell-diff-text-function-test ()
+  "Test that `agent-shell-diff-text-function' changes the text of each diff."
+  (let* ((diffs '(((:old . "a\n") (:new . "b\n") (:file . "one.txt"))
+                  ((:old . "c\n") (:new . "d\n") (:file . "two.txt"))))
+         (plain (agent-shell--format-diffs-as-text diffs))
+         (calls nil)
+         (agent-shell-diff-text-function
+          (lambda (text diff)
+            (push (cons diff (get-text-property 0 'font-lock-face text)) calls)
+            (string-replace "@@" "%%" text))))
+    (should (equal (agent-shell--format-diffs-as-text diffs)
+                   (string-replace "@@" "%%" plain)))
+    (should (equal (nreverse calls)
+                   (mapcar (lambda (diff) (cons diff 'diff-hunk-header)) diffs)))))
+
 (ert-deftest agent-shell--diff-line-stats-test ()
   "Test `agent-shell--diff-line-stats' function."
   ;; Test nil input

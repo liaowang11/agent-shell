@@ -6966,7 +6966,8 @@ Consecutive hunks of one file share a header."
     (when-let* ((sections
                  (seq-keep
                   (lambda (diff)
-                    (when-let* ((text (agent-shell--format-diff-as-text diff)))
+                    (when-let* ((text (agent-shell--format-diff-as-text diff))
+                                (text (funcall agent-shell-diff-text-function text diff)))
                       (let ((same-file (and (map-elt diff :new-line)
                                             (map-elt previous :new-line)
                                             (equal (map-elt diff :file)

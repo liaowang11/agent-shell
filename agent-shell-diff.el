@@ -54,6 +54,18 @@ to nil there first: ON-EXIT asks for an answer, so don't call it then."
   :type 'function
   :group 'agent-shell)
 
+(defvar agent-shell-diff-text-function (lambda (text _diff) text)
+  "Function that changes how an edit looks in the transcript.
+
+Called with the text of an edit, a unified diff with faces, and with the
+edit itself, and returns the text to show.  DIFF is for example:
+
+  ((:old . \"foo\") (:new . \"bar\") (:file . \"/tmp/a.txt\"))
+
+It runs on every update of the tool call, so it should be fast.  Text
+properties it adds are kept in the transcript, where they can be found
+again to change the looks later.")
+
 (defvar-local agent-shell-diff-revisit-function nil
   "Function that shows the view this buffer belongs to again.
 Called in the buffer with no arguments.  When nil, `agent-shell' pops to
