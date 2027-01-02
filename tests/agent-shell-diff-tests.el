@@ -438,6 +438,25 @@ It gets what the built-in view gets, and the shell the edit belongs to."
       (should (eq revisited (map-nested-elt state '(:tool-calls "tc-1" :diff-buffer))))
       (should-not (get-buffer-window revisited)))))
 
+(ert-deftest agent-shell-diff-kill-hooks-stay-in-the-diff-test ()
+  "Hooks that run after ours see the killed diff, not the shell.
+A hook that closes the windows of a killed shell would close them."
+  (dolist (kill (list #'agent-shell-diff-kill-buffer #'kill-buffer))
+    (with-temp-buffer
+      (let* ((seen nil)
+             (diff nil)
+             ;; Bound here: in the diff this would replace its own hook.
+             (kill-buffer-hook (list (lambda () (push (buffer-name) seen)))))
+        (setq diff (agent-shell-diff
+                    :diffs '(((:old . "hello\n") (:new . "world\n") (:file . "test.el")))
+                    ;; As an answer on the way out does.
+                    :on-exit (lambda () (agent-shell-diff-kill-buffer diff)))
+              seen nil)
+        (let ((name (buffer-name diff)))
+          (funcall kill diff)
+          (should-not (buffer-live-p diff))
+          (should (equal seen (list name))))))))
+
 (ert-deftest agent-shell-diff-killed-on-permission-response-test ()
   "Test that `agent-shell--send-permission-response' kills a tracked diff buffer."
   (let* ((diff-buf (agent-shell-diff

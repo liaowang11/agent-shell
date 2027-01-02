@@ -66,6 +66,9 @@ This variable is automatically set by :on-exit from `agent-shell-diff'
 and can be temporarily let-bound to nil to prevent the
 on-exit callback from running when the buffer is killed.")
 
+(defvar-local agent-shell-diff--exiting nil
+  "Non-nil while the on-exit callback of a diff being killed runs.")
+
 (defvar-local agent-shell-diff--file nil
   "Buffer-local file path associated with the diff.")
 
@@ -99,11 +102,13 @@ via `agent-shell-diff-mode-map'."
 
 (defun agent-shell-diff-kill-buffer (buffer)
   "Kill diff BUFFER, suppressing any `agent-shell-diff--on-exit' callback.
-If BUFFER is not live, do nothing."
+If BUFFER is not live, do nothing.  If it is being killed already, as when
+that callback answers a permission request, leave it to that kill."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (setq agent-shell-diff--on-exit nil))
-    (kill-buffer buffer)))
+    (unless (buffer-local-value 'agent-shell-diff--exiting buffer)
+      (kill-buffer buffer))))
 
 (defun agent-shell-diff-accept-all ()
   "Accept all changes in the current diff buffer."
@@ -230,15 +235,21 @@ Arguments:
                         (lambda ()
                           (when (and agent-shell-diff--on-exit
                                      (buffer-live-p calling-buffer))
-                            (with-current-buffer calling-buffer
-                              (funcall on-exit)))
-                          ;; Give focus back to calling buffer.
+                            (setq agent-shell-diff--exiting t)
+                            (unwind-protect
+                                (with-current-buffer calling-buffer
+                                  (funcall on-exit))
+                              (setq agent-shell-diff--exiting nil)))
+                          ;; Give focus back to calling buffer.  Selecting
+                          ;; its window makes it current, and the kill hooks
+                          ;; that follow would act on it.
                           (when (buffer-live-p calling-buffer)
-                            (ignore-errors
-                              (when (window-live-p calling-window)
-                                (unless (eq (window-buffer calling-window) calling-buffer)
-                                  (set-window-buffer calling-window calling-buffer))
-                                (select-window calling-window)))))
+                            (save-current-buffer
+                              (ignore-errors
+                                (when (window-live-p calling-window)
+                                  (unless (eq (window-buffer calling-window) calling-buffer)
+                                    (set-window-buffer calling-window calling-buffer))
+                                  (select-window calling-window))))))
                         nil t))
             (let ((map (copy-keymap agent-shell-diff-mode-map)))
               (when (and interrupt-key
