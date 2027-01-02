@@ -58,6 +58,8 @@ wire extras."
   ;; Claude and omp implement it.
   (should (map-elt (agent-shell-anthropic-make-claude-code-config) :initialize-meta))
   (should (map-elt (agent-shell-omp-make-agent-config) :initialize-meta))
+  ;; codex-acp answers AIR clients with AIR's older subagent draft.
+  (should-not (map-elt (agent-shell-openai-make-codex-config) :initialize-meta))
   ;; omp reports its run state as a `state_update' only when asked.
   (should (eq (map-elt (map-elt (agent-shell-omp-make-agent-config) :initialize-meta)
                        'stateUpdate)
@@ -69,11 +71,11 @@ wire extras."
 (ert-deftest agent-shell-subagents-capability-is-per-agent-test ()
   "Only agents that answer `subagents' with the subagents RFD are sent it.
 
-codex-acp answers an object-valued `clientCapabilities.subagents' with
-AIR's older draft (`subagent_spawned'), which this client does not
-render; without it, codex-acp reports subagents as plain tool calls."
+codex-acp does since 2.4; told of AIR as well, it would answer with AIR's
+older draft (`subagent_spawned'), which this client does not render."
   (dolist (case `((,(agent-shell-anthropic-make-claude-code-config) . t)
                   (,(agent-shell-omp-make-agent-config) . t)
+                  (,(agent-shell-openai-make-codex-config) . t)
                   (,(agent-shell-make-agent-config :identifier 'nobody) . nil)))
     (with-temp-buffer
       (let ((agent-shell--state (agent-shell--make-state :agent-config (car case)
@@ -1583,6 +1585,168 @@ result, after the child went idle."
       (should (string-match-p "Prompt" (map-elt child :text)))
       (should (string-match-p "Look for prior art" (map-elt child :text))))))
 
+(defun agent-shell-tests--codex-spawn (send session-id &optional title prompt)
+  "Dispatch, via SEND, what codex-acp sends when Codex spawns SESSION-ID.
+
+TITLE is the child's name, which Codex only gives with its newer agent
+tools.  PROMPT is the child's prompt, which those tools keep hidden: the
+messages then carry no content."
+  (let ((content (when prompt
+                   `((content . [((type . "text") (text . ,prompt))]))))
+        (outgoing-id (concat "call:to:" session-id))
+        (incoming-id (concat "amsg-" session-id)))
+    (apply #'agent-shell-tests--rfd-subagent-update
+           send session-id '(capabilities) (when title `((title . ,title))))
+    (apply send "root" '(sessionUpdate . "session_message")
+           (cons 'messageId outgoing-id) '(senderSessionId . "root")
+           (cons 'recipientSessionId session-id) content)
+    (agent-shell-tests--rfd-subagent-update
+     send session-id '(state (state . "running")))
+    (agent-shell-tests--rfd-subagent-update
+     send session-id '(capabilities (cancel)))
+    (agent-shell-tests--rfd-subagent-update send session-id '(cwd . "/tmp"))
+    (apply send session-id '(sessionUpdate . "session_message")
+           (cons 'messageId incoming-id) (cons 'recipientSessionId session-id)
+           '(senderSessionId . "root") (cons 'senderMessageId outgoing-id) content)
+    (funcall send "root" '(sessionUpdate . "session_message")
+             (cons 'messageId outgoing-id) (cons 'recipientMessageId incoming-id))))
+
+(ert-deftest agent-shell-codex-session-messages-without-content-draw-nothing-test ()
+  "Codex's messages that only link a hidden prompt draw and log nothing.
+
+Codex hides the prompt it spawns a child with, so codex-acp sends the
+parent's and the child's `session_message' without content, then links
+the two in an update carrying nothing but ids.  The child's answer has
+content and shows under its row."
+  (agent-shell-tests--with-transcript-dir dir
+    (let* ((root-file (expand-file-name "session.md" dir))
+           (rendered (agent-shell-tests--subagent-shell
+                      (lambda (send _end-turn _prompt)
+                        (agent-shell-tests--codex-spawn send "child" "Read a")
+                        (funcall send "child" '(sessionUpdate . "agent_message_chunk")
+                                 '(messageId . "m-child")
+                                 '(content (type . "text") (text . "CHILDTEXT")))
+                        (agent-shell-tests--rfd-subagent-update
+                         send "child" '(state (state . "idle") (stopReason . "end_turn")))
+                        (funcall send "root" '(sessionUpdate . "session_message")
+                                 '(messageId . "amsg-reply") '(senderSessionId . "child")
+                                 '(recipientSessionId . "root")
+                                 '(content . [((type . "text") (text . "CHILDREPLY"))])))
+                      root-file))
+           (child (agent-shell-tests--subagent-report rendered "child"))
+           (child-file (map-elt (agent-shell--native-subagent (map-elt rendered :state) "child")
+                                :transcript-file)))
+      (dolist (blocks (list (map-elt rendered :blocks) (map-elt child :blocks)))
+        (should-not (seq-find (lambda (id) (string-match-p "session-message" id)) blocks)))
+      (should (string-match-p "Subagent Read a" (map-elt rendered :text)))
+      (should (string-match-p "CHILDREPLY" (map-elt rendered :text)))
+      (should-not (string-match-p "CHILDTEXT" (map-elt rendered :text)))
+      (should (string-match-p "CHILDTEXT" (map-elt child :text)))
+      (dolist (file (list root-file child-file))
+        (should-not (string-match-p "^## \\(Prompt\\|To \\)"
+                                    (agent-shell-tests--file-text file))))
+      (should (string-match-p "^## Reply from Read a" (agent-shell-tests--file-text root-file))))))
+
+(ert-deftest agent-shell-session-message-link-keeps-the-prompt-test ()
+  "A prompt the parent sent stays in the child's row when its link arrives.
+
+codex-acp sends the parent's message before the child has received it, so
+it names no `recipientMessageId' yet; a later update links the two and
+carries no content."
+  (let* ((rendered (agent-shell-tests--subagent-shell
+                    (lambda (send _end-turn _prompt)
+                      (agent-shell-tests--codex-spawn
+                       send "child" nil "Look for prior art"))))
+         (text (map-elt rendered :text)))
+    (should (equal (map-elt (agent-shell--native-subagent (map-elt rendered :state) "child")
+                            :prompt)
+                   "Look for prior art"))
+    (should (string-match-p "Subagent[^▶▼]*Look for prior art" text))
+    (should-not (seq-find (lambda (id) (string-match-p "session-message" id))
+                          (map-elt rendered :blocks)))
+    (should (string-match-p "Look for prior art"
+                            (map-elt (agent-shell-tests--subagent-report rendered "child")
+                                     :text)))))
+
+(ert-deftest agent-shell-session-message-without-content-gives-no-notice-test ()
+  "A link to a session nobody announced does not announce content from it.
+
+A `last' restore of a Codex session drops the turn that announced a
+child, and a follow-up in the last turn sends the child's message with
+ids only."
+  (let ((rendered (agent-shell-tests--subagent-shell
+                   (lambda (send _end-turn _prompt)
+                     (funcall send "stranger" '(sessionUpdate . "session_message")
+                              '(messageId . "amsg-1") '(senderSessionId . "root")
+                              '(senderMessageId . "call:to:stranger"))))))
+    (should-not (map-elt rendered :blocks))
+    (should-not (map-nested-elt rendered '(:state :unknown-sessions)))))
+
+(ert-deftest agent-shell-untitled-subagents-are-numbered-test ()
+  "Children the agent gives no title are told apart by number.
+
+Codex's older agent tools name no child.  The name is what the row opens
+the child's buffer with, and what its permission requests are headed by."
+  (let* ((rendered (agent-shell-tests--subagent-shell
+                    (lambda (send _end-turn _prompt)
+                      (agent-shell-tests--codex-spawn send "one" nil "Reply one")
+                      (agent-shell-tests--codex-spawn send "two" nil "Reply two")
+                      (agent-shell-tests--codex-spawn send "three" "Reviewer"))))
+         (state (map-elt rendered :state)))
+    (should (equal (mapcar (lambda (id)
+                             (map-elt (agent-shell--native-subagent state id) :name))
+                           '("one" "two" "three"))
+                   '("#1" "#2" "Reviewer")))
+    (should (string-match-p "Subagent #1" (map-elt rendered :text)))
+    (should (string-match-p "Subagent #2" (map-elt rendered :text)))))
+
+(ert-deftest agent-shell-untitled-subagent-takes-a-later-title-test ()
+  "A title that arrives after the announcement replaces the number."
+  (let ((rendered (agent-shell-tests--subagent-shell
+                   (lambda (send _end-turn _prompt)
+                     (agent-shell-tests--codex-spawn send "child")
+                     (agent-shell-tests--rfd-subagent-update
+                      send "child" '(title . "Reviewer"))
+                     (agent-shell-tests--rfd-subagent-update
+                      send "child" '(state (state . "running")))))))
+    (should (string-match-p "Subagent Reviewer" (map-elt rendered :text)))
+    (should-not (string-match-p "#1" (map-elt rendered :text)))))
+
+(ert-deftest agent-shell-closed-subagent-keeps-how-it-ended-test ()
+  "An `unknown' state after a child finished leaves its outcome alone.
+
+Codex's `closeAgent' unloads a finished child, which codex-acp reports as
+`unknown'.  The child still completed.  One that was running is
+disconnected, and a closed one can be resumed."
+  (let (after-close)
+    (let* ((rendered (agent-shell-tests--subagent-shell
+                      (lambda (send _end-turn _prompt)
+                        (agent-shell-tests--codex-spawn send "child" "Read a")
+                        (agent-shell-tests--rfd-subagent-update
+                         send "child" '(state (state . "idle") (stopReason . "end_turn")))
+                        (agent-shell-tests--rfd-subagent-update
+                         send "child" '(state (state . "unknown")))
+                        (setq after-close
+                              (copy-tree (agent-shell--native-subagent
+                                          agent-shell--state "child")))
+                        (agent-shell-tests--rfd-subagent-update
+                         send "child" '(state (state . "running")))))))
+      (should (equal (map-elt after-close :state) "completed"))
+      (should (map-elt after-close :ended-at))
+      (should (equal (map-elt (agent-shell--native-subagent (map-elt rendered :state) "child")
+                              :state)
+                     "running")))))
+
+(ert-deftest agent-shell-subagent-without-task-has-no-empty-task-test ()
+  "A child announced with no description gets a buffer without a \"Task\" block."
+  (let ((child (agent-shell-tests--subagent-report
+                (agent-shell-tests--subagent-shell
+                 (lambda (send _end-turn _prompt)
+                   (agent-shell-tests--codex-spawn send "child" "Read a")))
+                "child")))
+    (should (equal (map-elt child :mode) 'agent-shell-subagent-mode))
+    (should-not (map-elt child :blocks))))
+
 (ert-deftest agent-shell-rfd-session-message-to-unknown-child-folds-like-a-tool-call-test ()
   "A launch's prompt to a child no `subagent_update' announced has no row.
 
@@ -1601,6 +1765,21 @@ its fold follows `agent-shell-tool-use-expand-by-default'."
                           :text)))
       (should (string-match-p (if expand "▼ To child" "▶ To child") text))
       (should (string-match-p "Look for prior art" text)))))
+
+(ert-deftest agent-shell-session-message-from-unknown-child-reads-as-its-reply-test ()
+  "An answer from a child no `subagent_update' announced is no prompt.
+
+A restore that replays only the last turn can drop the announcement and
+still show the child's answer to that turn."
+  (let ((text (map-elt (agent-shell-tests--subagent-shell
+                        (lambda (send _end-turn _prompt)
+                          (funcall send "root" '(sessionUpdate . "session_message")
+                                   '(messageId . "amsg_1") '(senderSessionId . "child")
+                                   '(recipientSessionId . "root")
+                                   '(content . [((type . "text")
+                                                 (text . "PINEAPPLE"))]))))
+                       :text)))
+    (should (string-match-p "Reply from child\\(?:.\\|\n\\)*PINEAPPLE" text))))
 
 (ert-deftest agent-shell-rfd-subagent-config-options-stay-off-the-shell-test ()
   "A child's `config_option_update' leaves the shell's config options alone.

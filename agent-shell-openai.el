@@ -41,6 +41,8 @@
 (declare-function agent-shell--tool-call-update-output-markdown "agent-shell")
 (declare-function agent-shell-subscribe-to "agent-shell")
 (declare-function agent-shell-unsubscribe "agent-shell")
+(declare-function agent-shell-subagents--running "agent-shell-subagents")
+(defvar agent-shell--state)
 
 (cl-defun agent-shell-openai-make-authentication (&key api-key codex-api-key login)
   "Create OpenAI authentication configuration.
@@ -190,10 +192,13 @@ authenticate request shape (see its \"DEFAULT_AUTH_REQUEST\")."
           '((methodId . "chat-gpt"))))))
 
 (defvar-local agent-shell-openai--terminal-output-snapshots nil
-  "Alist of Codex tool-call IDs and accumulated output in the current buffer.")
+  "Alist of accumulated Codex tool-call output in the current buffer.
+Each key is (SESSION-ID . TOOL-CALL-ID), as subagents stream here too.")
 
 (defun agent-shell-openai--subscribe-output-cleanup ()
-  "Clear Codex output snapshots when the current turn or session ends."
+  "Clear Codex output snapshots when the current turn or session ends.
+A subagent outlives the turn that spawned it, so a turn ending keeps the
+snapshots of those still running until a later one ends."
   (let (subscription)
     (setq subscription
           (agent-shell-subscribe-to
@@ -202,15 +207,21 @@ authenticate request shape (see its \"DEFAULT_AUTH_REQUEST\")."
                        (when (seq-contains-p '(turn-complete session-restored session-selected
                                                             init-session error clean-up)
                                              (map-elt event :event))
-                         (setq agent-shell-openai--terminal-output-snapshots nil)
-                         (agent-shell-unsubscribe :subscription subscription)))))))
+                         (setq agent-shell-openai--terminal-output-snapshots
+                               (when (memq (map-elt event :event) '(turn-complete error))
+                                 (let ((running (agent-shell-subagents--running agent-shell--state)))
+                                   (seq-filter (lambda (snapshot)
+                                                 (assoc (caar snapshot) running))
+                                               agent-shell-openai--terminal-output-snapshots))))
+                         (unless agent-shell-openai--terminal-output-snapshots
+                           (agent-shell-unsubscribe :subscription subscription))))))))
 
 (cl-defun agent-shell-openai--notification-adapter (&key acp-notification)
   "Adapt Codex terminal output in ACP-NOTIFICATION to standard ACP content.
 
-Accumulate `_meta.terminal_output_delta.data' by tool-call ID in the
-current buffer.  For example, deltas \"hello\\n\" and \"world\\n\" become a
-text content block containing \"```\\nhello\\nworld\\n```\".
+Accumulate `_meta.terminal_output_delta.data' by session and tool-call
+ID in the current buffer.  For example, deltas \"hello\\n\" and
+\"world\\n\" become a text content block containing \"```\\nhello\\nworld\\n```\".
 
 Only tool calls that stream deltas are tracked.  Once tracked, complete
 content or `rawOutput.formatted_output' snapshots replace the accumulated
@@ -224,20 +235,21 @@ Return ACP-NOTIFICATION after adaptation."
               ((equal (map-elt update 'sessionUpdate) "tool_call_update"))
               (tool-call-id (map-elt update 'toolCallId))
               ((stringp tool-call-id))
+              (key (cons (map-nested-elt acp-notification '(params sessionId)) tool-call-id))
               ((or (stringp (map-nested-elt update '(_meta terminal_output_delta data)))
-                   (map-elt agent-shell-openai--terminal-output-snapshots tool-call-id)))
+                   (map-elt agent-shell-openai--terminal-output-snapshots key)))
               (snapshot (agent-shell--tool-call-update-output-markdown update))
               (output (cond
                        ((or (not (string-empty-p snapshot))
                             (stringp (map-nested-elt update '(rawOutput formatted_output))))
                         snapshot)
                        ((stringp (map-nested-elt update '(_meta terminal_output_delta data)))
-                        (concat (map-elt agent-shell-openai--terminal-output-snapshots tool-call-id)
+                        (concat (map-elt agent-shell-openai--terminal-output-snapshots key)
                                 (map-nested-elt update '(_meta terminal_output_delta data))))
-                       (t (map-elt agent-shell-openai--terminal-output-snapshots tool-call-id)))))
+                       (t (map-elt agent-shell-openai--terminal-output-snapshots key)))))
     (unless agent-shell-openai--terminal-output-snapshots
       (agent-shell-openai--subscribe-output-cleanup))
-    (setf (map-elt agent-shell-openai--terminal-output-snapshots tool-call-id) output)
+    (setf (map-elt agent-shell-openai--terminal-output-snapshots key) output)
     (when-let* (((not (equal output snapshot)))
                 (text (string-trim-right output "\n+"))
                 ((not (string-empty-p text))))
@@ -273,6 +285,7 @@ Returns an agent configuration alist using `agent-shell-make-agent-config'."
    :client-maker (lambda (buffer)
                    (agent-shell-openai-make-codex-client :buffer buffer))
    :notification-adapter #'agent-shell-openai--notification-adapter
+   :client-capabilities '((subagents . ()))
    :install-instructions "See https://github.com/agentclientprotocol/codex-acp for installation."
    :update-command (lambda ()
                      (or agent-shell-openai-codex-acp-update-command

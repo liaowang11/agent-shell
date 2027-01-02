@@ -5187,6 +5187,8 @@ Notified once per such session."
               ((not (equal session-id root-session-id)))
               ((not (map-elt state :pending-restore)))
               ((agent-shell--session-bound-notification-p acp-notification))
+              ((not (agent-shell--empty-session-message-p
+                     (map-nested-elt acp-notification '(params update)))))
               ((not (member session-id (map-elt state :unknown-sessions)))))
     (agent-shell--ensure-state-key state :unknown-sessions)
     (map-put! state :unknown-sessions
@@ -5655,10 +5657,13 @@ around this call to reflect whether the update arrived out of turn."
            ;; buffer.  To a session nobody announced (a restore that
            ;; replays only the last turn can drop the announcement), it
            ;; renders in the shell after `agent-shell--note-unknown-session'.
-           (agent-shell--on-session-message
-            :state state
-            :update (map-nested-elt acp-notification '(params update)))
-           (agent-shell--activity-group-note-entry-type state "session_message"))
+           (unless (agent-shell--empty-session-message-p
+                    (map-nested-elt acp-notification '(params update)))
+             (agent-shell--on-session-message
+              :state state
+              :session-id (map-nested-elt acp-notification '(params sessionId))
+              :update (map-nested-elt acp-notification '(params update)))
+             (agent-shell--activity-group-note-entry-type state "session_message")))
           ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "async_task_spawned")
            (let* ((async-task-id (map-nested-elt acp-notification '(params update asyncTaskId)))
                   (name (map-nested-elt acp-notification '(params update name)))
@@ -8079,8 +8084,30 @@ WORK-STATE is nil, as for an ancestor announced after a reload.
               ('nil "disconnected")
               (_ "completed")))))
 
-(cl-defun agent-shell--on-session-message (&key state update)
-  "Render UPDATE, a subagents RFD `session_message', in STATE.
+(defun agent-shell--session-message-text (update)
+  "Return the text of UPDATE, a subagents RFD `session_message'.
+A block without text is named by its type.
+
+  (agent-shell--session-message-text
+   \='((content . [((type . \"text\") (text . \"See \")) ((type . \"image\"))])))
+  ;; => \"See [image]\""
+  (mapconcat (lambda (block)
+               (or (map-elt block 'text)
+                   (format "[%s]" (or (map-elt block 'type) "unknown"))))
+             (append (map-elt update 'content) nil)
+             ""))
+
+(defun agent-shell--empty-session-message-p (update)
+  "Return non-nil when UPDATE is a `session_message' with nothing to show.
+
+codex-acp sends one without content for a prompt Codex keeps hidden, and
+one carrying only ids to link the parent's copy of a message to the
+child's."
+  (and (equal (map-elt update 'sessionUpdate) "session_message")
+       (string-empty-p (agent-shell--session-message-text update))))
+
+(cl-defun agent-shell--on-session-message (&key state session-id update)
+  "Render UPDATE, a subagents RFD `session_message' on SESSION-ID, in STATE.
 
 claude-agent-acp sends a child's prompt and each SendMessage message to
 it as a `session_message' on the child's session, which
@@ -8091,21 +8118,20 @@ shell's.  Its `messageId' keys the fragment, so a message
 sent again updates the one already shown.
 
 Two more arrive on the parent, in place of the Agent call that launched
-the child: the prompt as the parent sent it, which carries
-`recipientMessageId', and the child's answer or hand-back, sent by one
-of this session's children.  Both go under the child's row, which
+the child: the prompt as the parent sent it, and the child's answer or
+hand-back, sent by one of this session's children.  The prompt carries
+`recipientMessageId' or, as codex-acp sends it before the child has it,
+names SESSION-ID as its sender.  Both go under the child's row, which
 stands for the Agent call (see `agent-shell--render-subagent-row').  A
 prompt to a child with no row renders on its own as \"To NAME\", folded
-like the tool call it replaces."
-  (let* ((text (mapconcat (lambda (block)
-                            (or (map-elt block 'text)
-                                (format "[%s]" (or (map-elt block 'type) "unknown"))))
-                          (append (map-elt update 'content) nil)
-                          ""))
+like the tool call it replaces, and an answer from one as \"Reply from
+NAME\"."
+  (let* ((text (agent-shell--session-message-text update))
          (sender (map-elt update 'senderSessionId))
          (sending-child (agent-shell--native-subagent state sender))
          (recipient (map-elt update 'recipientSessionId))
-         (outgoing (map-elt update 'recipientMessageId))
+         (outgoing (or (map-elt update 'recipientMessageId)
+                       (and sender (equal sender session-id))))
          (reply (and (not outgoing)
                      sending-child
                      (equal (map-elt sending-child :parent)
@@ -8116,7 +8142,10 @@ like the tool call it replaces."
                                                 state recipient)
                                                :name)
                                       recipient)))
-                 (reply
+                 ((or reply
+                      ;; A child a partial restore never announced.
+                      (and sender
+                           (equal session-id (map-nested-elt state '(:session :id)))))
                   (format "Reply from %s" (or (map-elt sending-child :name) sender)))
                  (t "Prompt")))
          (child (cond (reply sender)
@@ -8188,6 +8217,11 @@ stop away; one that omits the field keeps it.  A failed state's
 `error.message' is the failure's text, shown in the row; it can come in
 a later update than the failure itself.
 
+An `unknown' state for a child that already ended leaves its outcome
+alone: codex-acp sends it when Codex closes a finished child.  A child
+announced without a title is named by its number, such as \"#2\", until
+one arrives.
+
 The first sighting of a subagent registers it, gives it a transcript
 and a buffer, and draws its row.  Later ones update the row in place.
 A terminal state retires it.  A child that went idle can run again: a
@@ -8202,7 +8236,12 @@ later non-terminal state makes it running once more.
              (not (agent-shell--replayed-unannounced-subagent-end-p
                    state subagent-session-id update)))
     (agent-shell--watch-agent-process state)
-    (let* ((subagent-state (agent-shell--subagent-rfd-state (map-elt update 'state)))
+    (let* ((work-state (unless (and (equal (map-nested-elt update '(state state)) "unknown")
+                                    (map-elt (agent-shell--native-subagent
+                                              state subagent-session-id)
+                                             :ended-at))
+                         (map-elt update 'state)))
+           (subagent-state (agent-shell--subagent-rfd-state work-state))
            (name (map-elt update 'title))
            (task (map-elt update 'description))
            ;; `{cancel: {}}': acp.el decodes the empty object as nil.
@@ -8214,7 +8253,10 @@ later non-terminal state makes it running once more.
                                                  state subagent-session-id)
                                                 :error))))))
       (unless (agent-shell--native-subagent state subagent-session-id)
-        (agent-shell--save-native-subagent state subagent-session-id name task)
+        (agent-shell--save-native-subagent
+         state subagent-session-id
+         (or name (format "#%d" (1+ (length (map-elt state :native-subagents)))))
+         task)
         (agent-shell--start-subagent-transcript state subagent-session-id)
         (agent-shell--start-subagent-buffer state subagent-session-id)
         ;; A subagent spawning one of its own is what it is doing now.
@@ -8230,7 +8272,7 @@ later non-terminal state makes it running once more.
                          (cons :state subagent-state)
                          ;; The RFD state itself, which tells waiting
                          ;; from running (see `agent-shell--child-states').
-                         (cons :work-state (map-nested-elt update '(state state)))
+                         (cons :work-state (map-elt work-state 'state))
                          (cons :can-cancel can-cancel)
                          (cons :error error-message))))
       ;; A `capabilities' that names no `cancel' (null or `{}', both
@@ -8619,19 +8661,21 @@ cost a label rewrite each rather than a re-render of its task."
   (agent-shell-subagents--changed state))
 
 (defun agent-shell--start-subagent-buffer (state subagent-session-id)
-  "Make SUBAGENT-SESSION-ID's buffer in STATE and head it with its task.
+  "Make SUBAGENT-SESSION-ID's buffer in STATE and head it with its task, if any.
 
 Made at spawn rather than when first shown, so nothing the subagent
 streams before the user looks is lost.  The buffer stays out of sight
 until opened from the subagent's row."
   (when-let* ((group (agent-shell--session-subagent-group state subagent-session-id)))
     (let ((agent-shell--subagent-group group))
-      (agent-shell--update-fragment
-       :state state
-       :block-id (format "%s-task" (agent-shell--subagent-block-id subagent-session-id))
-       :label-left (propertize "Task" 'font-lock-face 'agent-shell-section-heading)
-       :body (or (map-elt (cdr group) :task) "")
-       :expanded t))))
+      (if-let* ((task (map-elt (cdr group) :task)))
+          (agent-shell--update-fragment
+           :state state
+           :block-id (format "%s-task" (agent-shell--subagent-block-id subagent-session-id))
+           :label-left (propertize "Task" 'font-lock-face 'agent-shell-section-heading)
+           :body task
+           :expanded t)
+        (agent-shell--subagent-target-buffer state)))))
 
 (defun agent-shell--subagent-row-block-ids (state)
   "Return the block ids of every subagent row registered in STATE."

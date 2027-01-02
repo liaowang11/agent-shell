@@ -291,6 +291,52 @@
           (should (equal (agent-shell--tool-call-update-output-markdown
                           (agent-shell-openai-tests--adapt-update nil)) "")))))))
 
+(defun agent-shell-openai-tests--session-output (session-id &optional data)
+  "Return the output of tool call \"one\" in SESSION-ID after an update.
+DATA is the terminal output the update streams, if any."
+  (agent-shell--tool-call-update-output-markdown
+   (map-nested-elt
+    (agent-shell--adapt-notification
+     :state agent-shell--state
+     :acp-notification
+     `((method . "session/update")
+       (params (sessionId . ,session-id)
+               (update (sessionUpdate . "tool_call_update")
+                       (toolCallId . "one")
+                       ,@(when data
+                           `((_meta (terminal_output_delta (data . ,data)))))))))
+    '(params update))))
+
+(ert-deftest agent-shell-openai-output-session-isolation-test ()
+  "A subagent's output stays apart from its parent's under one tool-call ID."
+  (with-temp-buffer
+    (agent-shell-openai-tests--initialize-state)
+    (agent-shell-openai-tests--session-output "root" "root output")
+    (should (equal (agent-shell-openai-tests--session-output "child") ""))
+    (should (equal (agent-shell-openai-tests--session-output "child" "child output")
+                   "```\nchild output\n```"))
+    (should (equal (agent-shell-openai-tests--session-output "root")
+                   "```\nroot output\n```"))))
+
+(ert-deftest agent-shell-openai-output-of-running-subagent-outlives-turn-test ()
+  "The parent's turn ending keeps what a running subagent has output so far.
+The next turn to end after the subagent finished clears it."
+  (dolist (event '(turn-complete error))
+    (with-temp-buffer
+      (agent-shell-openai-tests--initialize-state)
+      (agent-shell--save-native-subagent agent-shell--state "child" "Reader" nil)
+      (agent-shell-openai-tests--session-output "root" "root output")
+      (agent-shell-openai-tests--session-output "child" "first\n")
+      (agent-shell--emit-event :event event)
+      (should (equal (agent-shell-openai-tests--session-output "root") ""))
+      (should (equal (agent-shell-openai-tests--session-output "child" "second\n")
+                     "```\nfirst\nsecond\n```"))
+      (agent-shell--update-native-subagent
+       agent-shell--state "child" (list (cons :ended-at (current-time))))
+      (agent-shell--emit-event :event event)
+      (should-not agent-shell-openai--terminal-output-snapshots)
+      (should-not (map-elt agent-shell--state :event-subscriptions)))))
+
 (ert-deftest agent-shell-openai-output-restored-history-test ()
   "Adapt streamed output before buffering and replaying restored history."
   (with-temp-buffer
